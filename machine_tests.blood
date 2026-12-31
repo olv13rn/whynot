@@ -1,0 +1,190 @@
+namespace whynot
+
+/// Pretends that every program ends the way `out` says.
+layer std.sys.Process.Says(out: std.sys.Output): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.timeout_ns == 0 { fail std.sys.IoError { kind: .Invalid, path: "a program without a time limit" } }
+        if cmd.args.contains("-c") && !cmd.args.contains("-I") { fail std.sys.IoError { kind: .Invalid, path: "Python that would load the project's files" } }
+        out.clone()
+    }
+    ..
+}
+
+fn said(text: str) -> std.sys.Output { std.sys.Output { status: .Code { code: 0 }, stdout: text.clone(), stderr: "" } }
+
+/// Puts an empty program called `name` on the pretend `PATH`.
+fn install(name: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("PATH", "/usr/bin:/tools")
+    put("/tools/$name", "")?
+}
+
+test "asks an installed tool for its version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("v24.1.0\n")), Machine.Live("/p") } {
+        install("node")?
+        assert Machine.version("node") == .Some("v24.1.0")
+    }
+}
+test "a tool that isn't there has no version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+        assert Machine.version("python") == .None
+        assert Machine.version("pnpm") == .None
+        assert Machine.version("nvm") == .None
+    }
+}
+test "a tool that fails when asked has no version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+        install("python3")?
+        assert Machine.version("python3") == .None
+    }
+}
+test "a tool that is killed or takes too long has no version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Signal { number: 9 }, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+        install("python3")?
+        assert Machine.version("python3") == .None
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { timed_out: true, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+        install("python3")?
+        assert Machine.version("python3") == .None
+    }
+}
+test "a Python tool that fails when asked has no version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("") }), Machine.Live("/p") } {
+        install("poetry")?
+        assert Machine.version("poetry") == .None
+    }
+}
+test "finds nvm by its file" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        put("/home/me/.nvm/nvm.sh", "")?
+        assert Machine.version("nvm") == .Some("")
+    }
+}
+test "finds nvm where NVM_DIR says" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+        std.sys.Env.Test.set("NVM_DIR", "/opt/nvm")
+        put("/opt/nvm/nvm.sh", "")?
+        assert Machine.version("nvm") == .Some("")
+    }
+}
+test "reads a virtual environment's version without running it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+        put("/p/.venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.1\n")?
+        put("/p/.venv/bin/python", "")?
+        put("/p/uvenv/pyvenv.cfg", "home = /usr/bin\nversion_info = 3.11.9\n")?
+        put("/p/uvenv/bin/python", "")?
+        assert Machine.version("/p/.venv/bin/python") == .Some("Python 3.12.1")
+        assert Machine.version("/p/uvenv/bin/python") == .Some("Python 3.11.9")
+    }
+}
+test "an environment whose Python is a link to nothing has no version" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Process.Test } {
+        let temp = std.test.TempDir.new()?
+        let root = temp.path().clone()
+        defer std.test.TempDir.close_quiet(move temp)
+        let python = "$root/.venv/bin/python"
+        put("$root/.venv/pyvenv.cfg", "version = 3.12.1\n")?
+        put("$root/real-python", "")?
+        std.sys.Fs.make_dir_all("$root/.venv/bin")?
+        std.sys.Fs.symlink("$root/real-python", python)?
+        let before = provide { Machine.Live(root.clone()) } { Machine.version(python) }
+        std.sys.Fs.remove("$root/real-python")?
+        let later = provide { Machine.Live(root.clone()) } { Machine.version(python) }
+        assert before == .Some("Python 3.12.1")
+        assert later == .None
+    }
+}
+test "an environment that doesn't say its version still has a Python" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+        put("/p/env/bin/python", "")?
+        assert Machine.version("/p/env/bin/python") == .Some("")
+    }
+}
+test "a program from the project's own folder is never run" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+        std.sys.Env.Test.set("PATH", "/p/.venv/bin:/p/node_modules/.bin")
+        put("/p/.venv/pyvenv.cfg", "version = 3.12.1\n")?
+        put("/p/.venv/bin/python3", "")?
+        put("/p/node_modules/.bin/node", "")?
+        assert Machine.version("python3") == .Some("Python 3.12.1")
+        assert Machine.version("node") == .None
+        assert Machine.python_packages() == .None
+    }
+}
+test "asks python3 for its packages" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("Flask\nPyYAML\n")), Machine.Live("/p") } {
+        assert Machine.python_packages() == .None
+        install("python3")?
+        assert Machine.python_packages() == .Some(["Flask", "PyYAML"])
+    }
+}
+test "a python3 that can't list its packages means we can't tell" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Flask\n") }), Machine.Live("/p") } {
+        install("python3")?
+        assert Machine.python_packages() == .None
+    }
+}
+test "asks lsof who has a port" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("p12\ncnode\n")), Machine.Live("/p") } {
+        install("lsof")?
+        assert Machine.port_user(3000) == .Some("node")
+    }
+}
+test "a setting in the terminal counts" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, Machine.Live("/p") } {
+        std.sys.Env.Test.set("API_KEY", "x")
+        assert Machine.has_setting("API_KEY")
+        assert !Machine.has_setting("OTHER")
+    }
+}
+
+test "lists a package whose record is damaged by its folder's name" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let temp = std.test.TempDir.new()?
+        let root = temp.path().clone()
+        defer std.test.TempDir.close_quiet(move temp)
+        put("$root/whynot_whole-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: whynot-whole\n")?
+        std.sys.Fs.make_dir_all("$root/whynot_damaged-1.0.dist-info")?
+        let printed = answer_of("python3", ["-I", "-c", "import sys\nsys.path.append(sys.argv[1])\n$LIST_PACKAGES", root.clone()], root) ?? ""
+        let names = printed.lines()
+        assert names.contains("whynot-whole") && names.contains("whynot_damaged")
+    }
+}
+
+fn sh(script: str) -> std.sys.Command { std.sys.argv_command(["sh", "-c", script.clone()]) }
+
+test "a program that ends well is fine" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        assert run_live(sh("exit 0"))? == Ending { ok: true }
+    }
+}
+test "shows a program's errors and keeps them" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        assert run_live(sh("echo oh no >&2; exit 3"))? == Ending { ok: false, errors: "oh no\n" }
+        assert std.sys.Stdio.Capture.stderr_text()? == "oh no\n"
+    }
+}
+test "keeps only the end of very long errors" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        let end = run_live(sh("i=0; while [ $$i -lt 9000 ]; do echo 'a long line of nothing' >&2; i=$$((i+1)); done; echo last >&2; exit 1"))?
+        assert end.errors.ends_with("last\n")
+        assert end.errors.len() <= 70000
+    }
+}
+test "a program that leaves something running in the background still ends" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
+        assert run_live(sh("sleep 3 & echo done >&2; exit 1"))? == Ending { ok: false, errors: "done\n" }
+    }
+}
+test "being told to stop is not a crash" {
+    provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        assert run_live(sh("kill -TERM $$PPID; exec sleep 20"))? == Ending { ok: false, stopped: true }
+    }
+}
+test "finds a package manager without running it" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+        install("pnpm")?
+        assert Machine.version("pnpm") == .Some("")
+        assert Machine.version("yarn") == .None
+    }
+}

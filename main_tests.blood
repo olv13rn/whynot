@@ -1,0 +1,167 @@
+namespace whynot
+
+test "no arguments checks this folder" { assert read_args([]) == .Check { dir: "." } }
+test "a folder is checked" { assert read_args(["my app"]) == .Check { dir: "my app" } }
+test "run starts the project" {
+    assert read_args(["run"]) == .Run { dir: "." }
+    assert read_args(["run", "web"]) == .Run { dir: "web" }
+}
+test "run takes a command after two dashes" {
+    assert read_args(["run", "--", "node", "a.js", "--help"]) == .RunCommand { dir: ".", command: ["node", "a.js", "--help"] }
+    assert read_args(["run", "web", "--", "node"]) == .RunCommand { dir: "web", command: ["node"] }
+}
+test "help and version" {
+    assert read_args(["--help"]) == .Help
+    assert read_args(["-h"]) == .Help
+    assert read_args(["run", "--help"]) == .Help
+    assert read_args(["--version"]) == .Version
+}
+test "an unknown option is wrong" { assert read_args(["--fast"]) == .Wrong { why: "I don't know the option --fast" } }
+test "two folders is wrong" { assert read_args(["a", "b"]) == .Wrong { why: "Give me one folder at a time" } }
+test "two dashes without a command is wrong" { assert read_args(["run", "--"]) == .Wrong { why: "Put the command to run after the --" } }
+test "a command without run is wrong" { assert read_args(["--", "node"]) == .Wrong { why: "To run a command, use: whynot run -- COMMAND" } }
+
+test "a folder with no project in it" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/notes.txt", "")?
+        assert check_all("/p")? == .None
+    }
+}
+test "checks Node and the settings once" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=18\"}}")?
+        put("/p/manage.py", "")?
+        put("/p/.env.example", "A=1\n")?
+        put("/p/.env", "A=1\n")?
+        let found = check_all("/p")? ?? []
+        assert found.contains(good("Node 24.0.0 fits (package.json asks for >=18)"))
+        assert found.filter { f => f == good("All the settings in .env.example are set") }.len() == 1
+    }
+}
+test "a folder with only a Python version file is a Python project" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.12\n")?
+        assert check_all("/p")?.is_some()
+    }
+}
+test "a folder that isn't there gets a plain message" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/p/a.txt", "")?
+        assert folder("/nope") == .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "whynot: There is no folder called /nope\n"
+    }
+}
+test "a file given as the folder gets a plain message" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        put("/p/a.txt", "")?
+        assert folder("/p/a.txt") == .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "whynot: /p/a.txt is a file. Give me the project's folder instead\n"
+    }
+}
+test "a relative folder becomes an absolute one, so parent folders are checked too" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, Machine.Fake(m) } {
+        let temp = std.test.TempDir.new()?
+        let root = temp.path().clone()
+        defer std.test.TempDir.close_quiet(move temp)
+        put("$root/apps/web/package.json", "{\"dependencies\": {\"express\": \"^5\"}}")?
+        put("$root/node_modules/express/package.json", "{}")?
+        let here = folder(".") ?? ""
+        let web = std.sys.Fs.resolve("$root/apps/web")?
+        assert here.starts_with("/")
+        let given = std.path.relative(here, web)
+        assert !given.starts_with("/")
+        assert folder(given) == .Some(web)
+        assert check_all(folder(given) ?? "")? == .Some([good("Packages are installed")])
+    }
+}
+test "messages show the folder the way it was given" {
+    assert not_a_project(".") == "This folder doesn't look like a Node or Python project"
+    assert not_a_project("web") == "web doesn't look like a Node or Python project"
+    assert short_path("/me/app/package.json", "/me/app") == "package.json"
+    assert short_path("/other/file", "/me/app") == "/other/file"
+}
+test "finds both halves of a project" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"vite\"}}")?
+        put("/p/requirements.txt", "")?
+        assert halves("/p")? == [Half { kind: "Node", command: .Some("npm run dev") }, Half { kind: "Python" }]
+        put("/q/package.json", "{}")?
+        assert halves("/q")? == [Half { kind: "Node" }]
+        put("/r/readme", "")?
+        assert halves("/r")? == []
+    }
+}
+test "says what it starts" {
+    assert start_text(".", [Half { kind: "Node", command: .Some("npm run dev") }], 0) == "Running npm run dev"
+}
+test "says when it starts only half of a project" {
+    let node = Half { kind: "Node", command: .Some("npm run dev") }
+    assert start_text(".", [node.clone(), Half { kind: "Python" }], 0) == "Running npm run dev\nThis starts only the Node half of the project. To start the Python half too, use: whynot run -- COMMAND"
+    assert start_text("my app", [Half { kind: "Node" }, Half { kind: "Python", command: .Some("python3 app.py") }], 1) == "Running python3 app.py\nThis starts only the Python half of the project. To start the Node half too, use: whynot run \"my app\" -- COMMAND"
+    assert start_text(".", [node, Half { kind: "Python", command: .Some("python3 app.py") }], 0) == "Running npm run dev\nThis starts only the Node half of the project. To start the Python half too, use: whynot run -- python3 app.py"
+}
+test "half a project ending well says nothing good about the other half" {
+    assert end_text([Half { kind: "Node" }, Half { kind: "Python" }], 0) == .Some("The Node half ended without an error. I didn't start the Python half")
+    assert end_text([Half { kind: "Node" }], 0) == .None
+}
+test "only the half that ran is checked" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=18\"}}")?
+        put("/p/.env.example", "A=1\n")?
+        put("/p/.env", "A=1\n")?
+        let node = good("Node 24.0.0 fits (package.json asks for >=18)")
+        let settings = good("All the settings in .env.example are set")
+        assert check_half("/p", "Node")? == [node.clone(), settings.clone()]
+        let python = check_half("/p", "Python")?
+        assert python.contains(settings) && !python.contains(node)
+    }
+}
+test "lists the packages a project asks for, so a crash can name them" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"1\"}, \"devDependencies\": {\"vite\": \"1\"}}")?
+        put("/p/requirements.txt", "Flask-Cors==5\n")?
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\ndependencies = [\"httpx>=0.2\"]\n")?
+        assert listed_packages("/p")? == ["express", "vite", "Flask-Cors", "httpx"]
+        put("/q/package.json", "{ oops")?
+        assert listed_packages("/q")? == []
+    }
+}
+test "a folder with only a main.py is a Python project" {
+    let m = Pretend { tools: [("python3", "Python 3.14.2")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/main.py", "print('hi')\n")?
+        assert check_all("/p")? == .Some([])
+        assert halves("/p")? == [Half { kind: "Python", command: .Some("python3 main.py") }]
+    }
+}
+test "a mixed project says which half has its packages" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", ""), ("python3", "Python 3.14.2")], python_packages: .Some(["flask"]) }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"^5\"}}")?
+        put("/p/node_modules/express/package.json", "{}")?
+        put("/p/requirements.txt", "flask\n")?
+        let found = check_all("/p")? ?? []
+        assert found == [good("Node: Packages are installed"), good("Python: Packages are installed (for the whole computer, not in a virtual environment)")]
+    }
+}
+test "names the scripts when it can't tell which one starts the project" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"scripts\": {\"serve\": \"node .\", \"test\": \"node t.js\"}}")?
+        assert how_to_start("/p")? == "I can't tell how this project starts. Its scripts are: serve, test. To run one, use: whynot run -- npm run NAME"
+    }
+}
+test "asks for the command when a project has no scripts" {
+    provide { std.sys.MemFs } {
+        put("/p/check.py", "")?
+        assert how_to_start("/p")? == "I can't tell how this project starts. Give me the command: whynot run -- COMMAND"
+    }
+}
+test "shortens paths inside the project when explaining a crash" {
+    let long = Crash { what: "There is a mistake in the code, in /p/quiz/score.py on line 5", fix: "Fix /p/quiz/score.py" }
+    assert shorten(long, "/p") == Crash { what: "There is a mistake in the code, in quiz/score.py on line 5", fix: "Fix quiz/score.py" }
+}

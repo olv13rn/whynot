@@ -1,0 +1,274 @@
+/// The `whynot` command.
+namespace whynot
+
+const VERSION: str = "0.1.0"
+
+const HELP: str = "whynot tells you why a project won't run.
+
+Usage:
+  whynot [FOLDER]                     Check a Node or Python project
+  whynot run [FOLDER]                 Start it, and explain the error if it crashes
+  whynot run [FOLDER] -- COMMAND ...  Run this command instead
+
+Checking only reads files. It never runs the project or changes anything.
+
+Options:
+  -h, --help     Show this help
+  --version      Show the version
+
+Exit status: 0 if nothing is wrong (or the command ended well), 1 if something is, 2 if whynot couldn't look.
+"
+
+/// What the person asked for.
+@derive(Eq, Show)
+pub enum Ask {
+    Help,
+    Version,
+    Check { dir: str },
+    Run { dir: str },
+    RunCommand { dir: str, command: Vec<str> },
+    Wrong { why: str },
+}
+
+/// Work out what the command line asks for.
+pub fn read_args(args: Vec<str>) -> Ask {
+    let running = args.len() > 0 && args[0] == "run"
+    let dir: Option<str> = .None
+    let first: u64 = if running { 1 } else { 0 }
+    for i in first..args.len() {
+        let arg = args[i].clone()
+        if arg == "--" {
+            if !running { return .Wrong { why: "To run a command, use: whynot run -- COMMAND" } }
+            let command = args.slice(i + 1, args.len())
+            if command.is_empty() { return .Wrong { why: "Put the command to run after the --" } }
+            return .RunCommand { dir: dir ?? ".", command }
+        }
+        if arg == "-h" || arg == "--help" { return .Help }
+        if arg == "--version" { return .Version }
+        if arg.starts_with("-") { return .Wrong { why: "I don't know the option $arg" } }
+        if dir.is_some() { return .Wrong { why: "Give me one folder at a time" } }
+        dir = .Some(arg)
+    }
+    if running { .Run { dir: dir ?? "." } } else { .Check { dir: dir ?? "." } }
+}
+
+fn any_there(dir: str, files: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in files {
+        if std.sys.Fs.exists("$dir/$file")? { return true }
+    }
+    false
+}
+
+fn is_node(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } { any_there(dir, ["package.json"])? }
+
+fn is_python(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    any_there(dir, ["pyproject.toml", "requirements.txt", "Pipfile", ".python-version", "manage.py", "main.py", "app.py"])?
+}
+
+/// The Node or Python part of a project, and the command that starts it if that's clear.
+@derive(Eq, Show)
+struct Half { kind: str, command: Option<str> = .None }
+
+/// The parts of the project in `dir`.
+fn halves(dir: str) -> Vec<Half> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts: Vec<Half> = []
+    if is_node(dir)? { parts.push(Half { kind: "Node", command: node_start(dir)? }) }
+    if is_python(dir)? { parts.push(Half { kind: "Python", command: python_start(dir)? }) }
+    parts
+}
+
+/// What to say when it isn't clear how the project in `dir` starts.
+fn how_to_start(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = "I can't tell how this project starts."
+    let text = read_if_there("$dir/package.json")? ?? "{}"
+    let scripts: Vec<str> = []
+    if (try std.json.Value.parse(text)) is .Ok(package) { scripts = names_under(package, "scripts") }
+    if scripts.is_empty() { return "$start Give me the command: whynot run -- COMMAND" }
+    "$start Its scripts are: ${short_list(scripts)}. To run one, use: whynot run -- ${node_manager(dir)?} run NAME"
+}
+
+/// `crash` with files of the project in `dir` named from there, not by their whole path.
+fn shorten(crash: Crash, dir: str) -> Crash {
+    Crash { what: crash.what.replace("$dir/", ""), fix: crash.fix.replace("$dir/", "") }
+}
+
+/// Every finding for the project in the absolute folder `dir`, or `.None` if it isn't a kind we know.
+pub fn check_all(dir: str) -> Option<Vec<Finding>> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    let kinds: Vec<str> = []
+    if is_node(dir)? { kinds.push("Node") }
+    if is_python(dir)? { kinds.push("Python") }
+    if kinds.is_empty() { return .None }
+    .Some(check_parts(dir, kinds)?)
+}
+
+/// Every finding for one part of the project in `dir`.
+fn check_half(dir: str, kind: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    check_parts(dir, [kind.clone()])?
+}
+
+fn check_parts(dir: str, kinds: Vec<str>) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    let found: Vec<Finding> = []
+    for kind in kinds {
+        for f in move (if kind == "Node" { check_node(dir)? } else { check_python(dir)? }) {
+            if kinds.len() > 1 && f.what.starts_with("Packages are") { f.what = "$kind: ${f.what}" }
+            found.push(f)
+        }
+    }
+    for f in move check_settings(dir)? { found.push(f) }
+    found
+}
+
+/// The first part that isn't part `at`.
+fn other_half(parts: Vec<Half>, at: u64) -> Option<Half> {
+    for i in 0..parts.len() { if i != at { return .Some(parts[i].clone()) } }
+    .None
+}
+
+/// What to say before starting part `at` of a project, where `dir` is the folder as it was given.
+fn start_text(dir: str, parts: Vec<Half>, at: u64) -> str {
+    let running = "Running ${parts[at].command.clone() ?? ""}"
+    let .Some(other) = other_half(parts, at) else { return running }
+    let folder = if dir == "." { "" } else { " \"$dir\"" }
+    let command = other.command.clone() ?? "COMMAND"
+    "$running\nThis starts only the ${parts[at].kind} half of the project. To start the ${other.kind} half too, use: whynot run$folder -- $command"
+}
+
+/// What to say when part `at` of a project ends well, if other parts weren't started.
+fn end_text(parts: Vec<Half>, at: u64) -> Option<str> {
+    let .Some(other) = other_half(parts, at) else { return .None }
+    .Some("The ${parts[at].kind} half ended without an error. I didn't start the ${other.kind} half")
+}
+
+fn not_a_project(dir: str) -> str {
+    let name = if dir == "." { "This folder" } else { dir.clone() }
+    "$name doesn't look like a Node or Python project"
+}
+
+/// `path` without the folder `dir` in front.
+fn short_path(path: str, dir: str) -> str {
+    if path.starts_with("$dir/") { path[dir.len() + 1..path.len()].clone() } else { path.clone() }
+}
+
+/// `dir` as an absolute folder, or `.None` after telling the person why it can't be used.
+fn folder(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let looked = try {
+        let path = std.sys.Fs.resolve(dir)?
+        let _ = std.sys.Fs.list(path)?
+        path
+    }
+    match looked {
+        .Ok(path) => .Some(path),
+        .Err(std.sys.IoError { kind, .. }) => {
+            std.sys.Stdio.eprintln(match kind {
+                .NotFound => "whynot: There is no folder called $dir",
+                .NotDir => "whynot: $dir is a file. Give me the project's folder instead",
+                _ => "whynot: I can't look inside $dir: ${kind.message()}",
+            })
+            .None
+        },
+    }
+}
+
+/// How many characters fit across the terminal.
+fn screen_width() -> u64 needs { std.sys.Tty } {
+    let out = std.os.from_raw(1)
+    let size = try std.sys.Tty.winsize(out)
+    let _ = std.os.into_raw(move out)
+    if size is .Ok(s) && s.cols > 0 { s.cols.to_u64() } else { 80 }
+}
+
+fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Tty } fails { std.sys.IoError } {
+    let .Some(path) = folder(dir) else { return 2 }
+    let checked = provide { Machine.Live(path.clone()) } { check_all(path)? }
+    let .Some(found) = checked else {
+        std.sys.Stdio.eprintln("whynot: ${not_a_project(dir)}")
+        return 2
+    }
+    let width = if std.sys.Stdio.is_tty(1) { screen_width() } else { 100 }
+    std.sys.Stdio.write_out(render(found, width, in_colour(1)))?
+    if has_problem(found) { 1 } else { 0 }
+}
+
+/// Whether to colour what goes to `stream` (1 for output, 2 for errors).
+fn in_colour(stream: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    std.sys.Stdio.is_tty(stream) && std.sys.Env.var("NO_COLOR").is_none()
+}
+
+/// Run `cmd` in the absolute folder `path`. If it fails, check the setup of `kind` (every part if it's empty) and
+/// explain the error.
+fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    cmd.cwd = path.clone()
+    let crash: Option<Crash> = .None
+    let end = run_live(cmd) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            crash = .Some(Crash { what: "I can't find the program ${cmd.program}", fix: "Check its name, or install it" })
+            Ending { ok: false }
+        },
+        std.sys.IoError { kind: why, .. } => {
+            crash = .Some(Crash { what: "I couldn't start ${cmd.program}: ${why.message()}", fix: "Check that it's a program you can run" })
+            Ending { ok: false }
+        },
+    }
+    if end.ok || end.stopped { return end }
+    if crash.is_none() { crash = explain(end.errors, node_manager(path)?, listed_packages(path)?) }
+    if crash is .Some(c) { crash = .Some(shorten(c, path)) }
+    let checked: Result<Option<Vec<Finding>>, std.sys.IoError> = try {
+        provide { Machine.Live(path.clone()) } {
+            if kind.is_empty() { check_all(path)? } else { Option.Some(check_half(path, kind)?) }
+        }
+    }
+    let found: Option<Vec<Finding>> = if checked is .Ok(f) { f.clone() } else { .None }
+    let part = if kind.is_empty() { "the project" } else { "the $kind half" }
+    let text = render_failure(found, crash, error_line(end.errors), part, in_colour(2))
+    std.sys.Stdio.write_err_bytes("\nwhynot: $text")?
+    end
+}
+
+fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let .Some(path) = folder(dir) else { return 2 }
+    let parts = halves(path)?
+    if parts.is_empty() {
+        std.sys.Stdio.eprintln("whynot: ${not_a_project(dir)}")
+        return 2
+    }
+    for i in 0..parts.len() {
+        let .Some(command) = parts[i].command.clone() else { continue }
+        std.sys.Stdio.eprintln("whynot: ${start_text(dir, parts, i)}\n")
+        let kind = if parts.len() == 1 { "" } else { parts[i].kind.clone() }
+        let end = run(std.sys.shell_command(command), path, kind)?
+        if end.ok && end_text(parts, i) is .Some(text) { std.sys.Stdio.eprintln("\nwhynot: $text") }
+        return if end.ok || end.stopped { 0 } else { 1 }
+    }
+    let found = provide { Machine.Live(path.clone()) } { check_all(path)? }
+    if render_problems(found ?? [], in_colour(2)) is .Some(problems) {
+        std.sys.Stdio.write_err_bytes("whynot: I can't tell how this project starts. $problems")?
+        return 1
+    }
+    std.sys.Stdio.eprintln("whynot: ${how_to_start(path)?}")
+    2
+}
+
+fn answer(ask: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty } fails { std.sys.IoError } {
+    match ask {
+        .Help => { std.sys.Stdio.write_out(HELP)?; 0 },
+        .Version => { std.sys.Stdio.write_out("whynot $VERSION\n")?; 0 },
+        .Check { dir } => check(dir)?,
+        .Run { dir } => start(dir)?,
+        .RunCommand { dir, command } => {
+            let .Some(path) = folder(dir) else { return 2 }
+            let end = run(std.sys.argv_command(command), path, "")?
+            if end.ok || end.stopped { 0 } else { 1 }
+        },
+        .Wrong { why } => { std.sys.Stdio.eprintln("whynot: $why\nFor help, use: whynot --help"); 2 },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty } {
+    answer(read_args(std.os.args())) catch {
+        std.sys.IoError { path, kind } => {
+            let here = std.sys.Fs.resolve(".") ?? ""
+            std.sys.Stdio.eprintln("whynot: I couldn't read ${short_path(path, here)}: ${kind.message()}")
+            2
+        },
+    }
+}

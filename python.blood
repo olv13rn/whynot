@@ -1,0 +1,540 @@
+/// Checks for Python projects.
+namespace whynot
+
+fn is_name_byte(b: u8) -> bool {
+    is_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-' || b == '_' || b == '.'
+}
+
+/// The package a requirement such as `uvicorn[standard]>=0.30` names, or `.None` if it only applies
+/// sometimes or isn't a plain name.
+fn package_in(requirement: str) -> Option<str> {
+    let line = requirement.trim()
+    if line.is_empty() || line.contains(";") || line.contains("://") || line.ends_with(".whl") { return .None }
+    let end: u64 = 0
+    while end < line.len() && is_name_byte(line.byte(end)) { end += 1 }
+    if end == 0 || line.byte(0) == '-' || line.byte(0) == '.' { return .None }
+    if end < line.len() {
+        let next = line.byte(end)
+        if next != '[' && next != ' ' && next != '(' && next != '\\' && !is_op(next) { return .None }
+    }
+    .Some(line[0..end].clone())
+}
+
+/// The packages named in the text of a `requirements.txt`, leaving out lines that only apply sometimes.
+pub fn required_packages(text: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for raw in text.lines() {
+        let line = raw.split("#").get_cloned(0) ?? ""
+        if package_in(line) is .Some(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+/// `name` the way package indexes compare names: lower case, with each run of `-`, `_` and `.` as one `-`.
+fn plain_name(name: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '_' || b == '.' { gap = true; continue }
+        if gap && !out.is_empty() { out.push("-") }
+        gap = false
+        out.push(name[i..i + 1])
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// What installs a project's packages.
+@derive(Copy, Eq)
+enum Installer { Pip, Uv, Poetry, Pipenv }
+
+/// Where a project's packages come from: the installer, whether a lock file proves it, and the
+/// folder of its virtual environment inside the project.
+struct Setup { by: Installer, locked: bool, venv: Option<str> }
+
+fn command_of(by: Installer) -> str {
+    match by { .Pip => "pip", .Uv => "uv", .Poetry => "poetry", .Pipenv => "pipenv" }
+}
+
+fn how_to_get(by: Installer) -> str {
+    match by {
+        .Pip => "Install Python from https://www.python.org/downloads",
+        .Uv => "Install uv from https://docs.astral.sh/uv",
+        .Poetry => "Install Poetry from https://python-poetry.org/docs",
+        .Pipenv => "Install Pipenv from https://pipenv.pypa.io",
+    }
+}
+
+fn installer_by_lock(dir: str) -> Installer needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$dir/uv.lock")? { return .Uv }
+    if std.sys.Fs.exists("$dir/poetry.lock")? { return .Poetry }
+    if std.sys.Fs.exists("$dir/Pipfile")? { return .Pipenv }
+    .Pip
+}
+
+/// The name of the virtual environment folder in `dir`.
+fn venv_in(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in [".venv", "venv", "env"] {
+        if std.sys.Fs.exists("$dir/$name/bin/python")? || std.sys.Fs.exists("$dir/$name/pyvenv.cfg")? {
+            return .Some(name.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the packages could be in an environment outside `dir`: one the terminal has switched on,
+/// or one in a parent folder.
+fn venv_elsewhere(dir: str) -> bool needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    if Machine.has_setting("VIRTUAL_ENV") || Machine.has_setting("CONDA_PREFIX") { return true }
+    let at = dir.clone()
+    while at != "/" && !at.is_empty() {
+        at = std.path.parent(at) ?? "/"
+        if venv_in(at)?.is_some() { return true }
+    }
+    false
+}
+
+/// The packages installed in the virtual environment `venv`, or `.None` if that can't be told.
+fn installed_in(venv: str) -> Option<Vec<str>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = read_if_there("$venv/pyvenv.cfg")? ?? ""
+    if settings.contains("include-system-site-packages = true") { return .None }
+    let names: Vec<str> = []
+    let found_folder = false
+    for lib in ["lib", "lib64"] {
+        if !std.sys.Fs.exists("$venv/$lib")? { continue }
+        for python in std.sys.Fs.list("$venv/$lib")? {
+            let packages = "$venv/$lib/${python.name}/site-packages"
+            if !python.name.starts_with("python") || !std.sys.Fs.exists(packages)? { continue }
+            found_folder = true
+            for entry in std.sys.Fs.list(packages)? {
+                for ending in [".dist-info", ".egg-info", ".egg-link", ".egg"] {
+                    if !entry.name.ends_with(ending) { continue }
+                    let stem = entry.name[0..entry.name.len() - ending.len()].clone()
+                    // `.egg-link` names have no version, so a dash there is part of the name.
+                    let name = if ending == ".egg-link" { stem.clone() } else { stem.split("-").get_cloned(0) ?? "" }
+                    names.push(name)
+                    break
+                }
+            }
+        }
+    }
+    if found_folder { .Some(names) } else { .None }
+}
+
+/// `want` with full version numbers where Python reads a short one as its first release: `>3.8`
+/// allows 3.8.1, unlike npm's. `.None` for a bare `3.11`, which hardly anyone means exactly.
+fn python_range(want: str) -> Option<str> {
+    let out: Vec<str> = []
+    let op = ""
+    for word in want.replace(",", " ").split(" ") {
+        let w = word.trim()
+        if w.is_empty() { continue }
+        if w == "||" { out.push(w.clone()); continue }
+        let at: u64 = 0
+        while at < w.len() && is_op(w.byte(at)) { at += 1 }
+        if at > 0 { op = w[0..at].clone() }
+        if at == w.len() { continue }
+        let number = w[at..w.len()].clone()
+        let short = !number.contains("*") && number.split(".").len() < 3
+        if short && (op == "" || op == "==" || op == "===") { return .None }
+        if short && (op == ">" || op == "<=" || op == "!=") {
+            number.push(if number.contains(".") { ".0" } else { ".0.0" })
+        }
+        out.push("$op$number")
+        op = ""
+    }
+    .Some(std.text.join(out, " "))
+}
+
+fn python_fix(want: str) -> str needs { Machine } {
+    let .Some(version) = suggest(want, 2) else {
+        return "Install a Python version that fits $want from https://www.python.org/downloads"
+    }
+    if Machine.version("pyenv").is_some() { return "pyenv install $version && pyenv local $version" }
+    "Install Python $version from https://www.python.org/downloads"
+}
+
+/// The Python version in `text`, or `.None` unless it plainly gives one, such as `Python 3.11.4`.
+fn python_version(text: str) -> Option<Version> {
+    let line = text.trim()
+    if !line.starts_with("Python ") && (line.is_empty() || !is_digit(line.byte(0))) { return .None }
+    let .Some(v) = read_version(line) else { return .None }
+    if line.contains("${v.major}.") { .Some(v) } else { .None }
+}
+
+/// A Python version some file asks for: `want` as written there, and `range` as `fits` reads it.
+struct Wanted { want: str, range: str, file: str }
+
+/// The version in a `.python-version` file. Its first line is the main one.
+fn pinned_version(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = read_if_there("$dir/.python-version")? else { return .None }
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.is_empty() && !line.starts_with("#") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+/// The Python versions that a parsed `pyproject.toml` allows.
+fn python_in_project(project: toml.Value) -> Option<str> {
+    if project.get_table("project") is .Some(table) {
+        if table.get_str("requires-python") is .Some(want) { return .Some(want) }
+    }
+    let .Some(poetry) = poetry_table(project) else { return .None }
+    let .Some(wanted) = poetry.get_table("dependencies") else { return .None }
+    wanted.get_str("python")
+}
+
+fn poetry_table(project: toml.Value) -> Option<toml.Value> {
+    let .Some(tool) = project.get_table("tool") else { return .None }
+    tool.get_table("poetry")
+}
+
+/// Whether a Poetry or Pipenv entry always applies. One with a key we don't know might not.
+fn always_applies(value: toml.Value) -> bool {
+    match value {
+        .Str { .. } => true,
+        .Table { entries } => {
+            let plain: Vec<str> = ["version", "extras", "git", "branch", "tag", "rev", "ref", "path", "file", "url", "develop", "editable", "index", "source", "subdirectory", "allow-prereleases"]
+            for entry in entries { if !plain.contains(entry.key) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// The package names in the table `key` of a parsed `pyproject.toml` or `Pipfile`.
+fn packages_under(file: toml.Value, key: str) -> Vec<str> {
+    let names: Vec<str> = []
+    if file.get_table(key) is .Some(group) {
+        if group is .Table { entries } {
+            for entry in entries {
+                if entry.key != "python" && always_applies(entry.value) { names.push(entry.key.clone()) }
+            }
+        }
+    }
+    names
+}
+
+/// The packages that a parsed `pyproject.toml` always needs.
+fn packages_in_project(project: toml.Value) -> Vec<str> {
+    let names: Vec<str> = []
+    if project.get_table("project") is .Some(table) {
+        let listed = table.get_array("dependencies") ?? []
+        for item in listed {
+            if item is .Str { v } {
+                if package_in(v) is .Some(name) { names.push(name.clone()) }
+            }
+        }
+    }
+    if poetry_table(project) is .Some(poetry) {
+        for name in packages_under(poetry, "dependencies") { names.push(name.clone()) }
+    }
+    names
+}
+
+/// Read a TOML file of the project. A mistake in it goes in `found`.
+fn read_toml(dir: str, file: str, mut found: Vec<Finding>) -> Option<toml.Value> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(source) = read_if_there("$dir/$file")? else { return .None }
+    let value = toml.parse(source) catch {
+        toml.Error { line, .. } => {
+            found.push(Finding {
+                level: .Broken,
+                what: "$file has a mistake on line $line",
+                fix: .Some("Fix the TOML there: text values need quotes"),
+            })
+            return .None
+        },
+    }
+    .Some(value)
+}
+
+/// Whether Poetry keeps this project's environment in the project folder.
+fn poetry_in_project(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let settings = read_if_there("$dir/poetry.toml")? ?? ""
+    settings.replace(" ", "").contains("in-project=true")
+}
+
+/// The command that installs the project's packages into the environment `venv`.
+fn install_command(setup: Setup, venv: str, from_requirements: bool) -> str needs { Machine } {
+    let command = match setup.by {
+        .Pip => { return if from_requirements { "$venv/bin/pip install -r requirements.txt" } else { "$venv/bin/pip install -e ." } },
+        .Uv => "uv sync",
+        .Poetry => "poetry install",
+        .Pipenv => "pipenv install",
+    }
+    if Machine.version(command_of(setup.by)).is_some() { command } else { "${how_to_get(setup.by)}, then: $command" }
+}
+
+fn remake_command(setup: Setup, venv: str, from_requirements: bool) -> str needs { Machine } {
+    let install = install_command(setup, venv, from_requirements)
+    if setup.by == .Uv { install } else { "python3 -m venv --clear $venv && $install" }
+}
+
+fn no_environment(fix: str) -> Finding {
+    Finding {
+        level: .Broken,
+        what: "The packages aren't installed yet: there is no virtual environment",
+        fix: .Some(fix.clone()),
+    }
+}
+
+/// What the computer's own Python says about the packages `wanted` when a project has no virtual
+/// environment. `fix` makes one.
+fn without_environment(wanted: Vec<str>, fix: str) -> Finding needs { Machine } {
+    let .Some(names) = Machine.python_packages() else {
+        return Finding { level: .Unsure, what: "The packages may not be installed: there is no virtual environment", fix: .Some(fix.clone()) }
+    }
+    let missing = lacking(wanted, names)
+    if missing.is_empty() && !wanted.is_empty() {
+        let active = Machine.has_setting("VIRTUAL_ENV") || Machine.has_setting("CONDA_PREFIX")
+        let where_from = if active { "" } else { " (for the whole computer, not in a virtual environment)" }
+        return Finding { level: .Good, what: "Packages are installed$where_from" }
+    }
+    if missing.len() == wanted.len() { return no_environment(fix) }
+    Finding { level: .Broken, what: some_missing(missing), fix: .Some(fix.clone()) }
+}
+
+/// The packages in `wanted` that aren't among the installed `names`.
+fn lacking(wanted: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let installed = names.map { name => plain_name(name) }
+    wanted.filter { name => !installed.contains(plain_name(name)) }
+}
+
+fn some_missing(missing: Vec<str>) -> str {
+    let verb = if missing.len() == 1 { "isn't" } else { "aren't" }
+    "${count_of(missing.len(), "package")} $verb installed: ${short_list(missing)}"
+}
+
+/// The packages `wanted` that the environment `venv` lacks.
+fn missing_packages(dir: str, setup: Setup, venv: str, wanted: Vec<str>, from_requirements: bool) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    let .Some(installed) = installed_in("$dir/$venv")? else { return [] }
+    if wanted.is_empty() { return [] }
+    let missing = lacking(wanted, installed)
+    if missing.is_empty() { return [Finding { level: .Good, what: "Packages are installed" }] }
+    let fix = install_command(setup, venv, from_requirements)
+    if setup.by == .Pip && !installed.contains("pip") && Machine.version("uv").is_some() {
+        fix = "uv pip install --python $venv/bin/python ${if from_requirements { "-r requirements.txt" } else { "-e ." }}"
+    }
+    if missing.len() == wanted.len() {
+        return [Finding { level: .Broken, what: "The packages aren't installed yet", fix: .Some(fix) }]
+    }
+    [Finding { level: .Broken, what: some_missing(missing), fix: .Some(fix) }]
+}
+
+/// Compare the Python in use with every version the project asks for.
+fn version_findings(setup: Setup, have: Version, wants: Vec<Wanted>, from_requirements: bool) -> Vec<Finding> needs { Machine } {
+    let found: Vec<Finding> = []
+    let now = "${have.major}.${have.minor}.${have.patch}"
+    // Poetry and Pipenv pick a Python themselves, so without an environment to look at, a wrong one
+    // in the terminal proves nothing.
+    let picks_itself = setup.venv.is_none() && setup.by != .Pip && Machine.version(command_of(setup.by)).is_some()
+    for w in wants {
+        let .Some(ok) = fits(have, w.range) else { continue }
+        if ok {
+            found.push(Finding { level: .Good, what: "Python $now fits (${w.file} asks for ${w.want})" })
+            continue
+        }
+        if picks_itself { continue }
+        let who = "you have"
+        let fix = python_fix(w.want)
+        if setup.venv is .Some(venv) {
+            who = "$venv has"
+            let remake = remake_command(setup, venv, from_requirements)
+            let computer_fits = false
+            if Machine.version("python3") is .Some(text) {
+                if python_version(text) is .Some(v) { computer_fits = fits(v, w.range) ?? false }
+            }
+            fix = if computer_fits || setup.by == .Uv { remake.clone() } else { "$fix, then: $remake" }
+        }
+        found.push(Finding {
+            level: .Broken,
+            what: "Needs Python ${w.want}, but $who $now (from ${w.file})",
+            fix: .Some(fix.clone()),
+        })
+        break
+    }
+    found
+}
+
+/// Whether the environment `venv` in `dir` can't work, because the Python it was made with was removed.
+fn python_gone(dir: str, venv: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$dir/$venv/pyvenv.cfg")? && leads_nowhere("$dir/$venv/bin/python") && leads_nowhere("$dir/$venv/bin/python3")
+}
+
+/// Whether `path` is missing or a link to something that is. `exists` says yes to such a link.
+fn leads_nowhere(path: str) -> bool needs { std.sys.Fs } {
+    try { !std.sys.Fs.exists(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { kind, .. } => kind == .NotFound }
+}
+
+/// What the project's files ask for: Python versions and packages. A mistake in a file goes in `found`.
+fn read_needs(dir: str, mut setup: Setup, mut wants: Vec<Wanted>, mut found: Vec<Finding>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let packages: Vec<str> = []
+    if read_toml(dir, "pyproject.toml", mut found)? is .Some(project) {
+        if setup.by == .Pip && poetry_table(project).is_some() { setup.by = .Poetry }
+        packages = packages_in_project(project)
+        if python_in_project(project) is .Some(want) {
+            if python_range(want) is .Some(range) { wants.push(Wanted { want, range, file: "pyproject.toml" }) }
+        }
+    }
+    if setup.by == .Pipenv {
+        if read_toml(dir, "Pipfile", mut found)? is .Some(pipfile) {
+            packages = packages_under(pipfile, "packages")
+            if pipfile.get_table("requires") is .Some(needed) {
+                if needed.get_str("python_version") is .Some(want) {
+                    wants.push(Wanted { want: want.clone(), range: want, file: "Pipfile" })
+                }
+            }
+        }
+    }
+    if setup.by == .Pip {
+        if read_if_there("$dir/requirements.txt")? is .Some(text) { packages = required_packages(text) }
+    }
+    packages
+}
+
+/// Whether we know the version `have` and it breaks one of `wants`.
+fn wrong_python(have: Option<Version>, wants: Vec<Wanted>) -> bool {
+    let .Some(v) = have else { return false }
+    wants.any { w => fits(v, w.range) == .Some(false) }
+}
+
+/// Whether the computer's Python, version `have`, can run the project without an environment.
+fn computer_can_run(have: Option<Version>, wants: Vec<Wanted>, packages: Vec<str>) -> bool needs { Machine } {
+    if wrong_python(have, wants) { return false }
+    let .Some(names) = Machine.python_packages() else { return false }
+    !packages.is_empty() && lacking(packages, names).is_empty()
+}
+
+/// Checks for Python itself, its version and the project's packages.
+fn python_setup(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    let found: Vec<Finding> = []
+    let by = installer_by_lock(dir)?
+    let setup = Setup { by, locked: by != .Pip, venv: venv_in(dir)? }
+    let from_requirements = std.sys.Fs.exists("$dir/requirements.txt")?
+    let pinned = pinned_version(dir)?
+    let printed = Machine.version(if setup.venv is .Some(venv) { "$dir/$venv/bin/python" } else { "python3" })
+    let have = python_version(printed ?? "")
+
+    let wants: Vec<Wanted> = []
+    if pinned is .Some(want) {
+        // A project runs fine on 3.12.1 when it asks for 3.12.4, so only a different 3.x matters.
+        let close = false
+        if have is .Some(h) {
+            if read_version(want) is .Some(v) { close = v.major == h.major && v.minor == h.minor && fits(h, want) != .Some(true) }
+        }
+        if !close { wants.push(Wanted { want: want.clone(), range: want.clone(), file: ".python-version" }) }
+    }
+    let packages = read_needs(dir, mut setup, mut wants, mut found)?
+    let mistakes = !found.is_empty()
+
+    if setup.venv is .Some(venv) {
+        if python_gone(dir, venv)? && Machine.version("python3").is_some() {
+            return [Finding {
+                level: .Broken,
+                what: "The virtual environment in $venv is broken: its Python is gone",
+                fix: .Some(remake_command(setup, venv, from_requirements)),
+            }]
+        }
+    }
+    let on_computer = setup.venv.is_none() && printed.is_some() && computer_can_run(have, wants, packages)
+    if setup.by == .Uv && setup.venv.is_none() && !on_computer {
+        // uv gets the right Python by itself, so there is nothing else to check yet.
+        if Machine.version("uv").is_none() {
+            return [Finding { level: .Broken, what: "This project uses uv, which isn't installed", fix: .Some(how_to_get(.Uv)) }]
+        }
+        if mistakes || Machine.has_setting("UV_PROJECT_ENVIRONMENT") { return found }
+        // The computer's packages are no use to a project that needs another Python.
+        found.push(if wrong_python(have, wants) { no_environment("uv sync") } else { without_environment(packages, "uv sync") })
+        return found
+    }
+    if printed.is_none() && (setup.venv.is_none() || python_gone(dir, setup.venv ?? "")?) {
+        if pinned is .Some(want) && Machine.version("pyenv").is_some() {
+            return [Finding { level: .Broken, what: "Python $want isn't installed (from .python-version)", fix: .Some("pyenv install $want") }]
+        }
+        return [Finding { level: .Broken, what: "Python isn't installed", fix: .Some(how_to_get(.Pip)) }]
+    }
+    if have is .Some(h) {
+        for f in move version_findings(setup, h, wants, from_requirements) { found.push(f) }
+    }
+    if mistakes { return found }
+
+    if setup.venv is .Some(venv) {
+        // A wrong Python means remaking the environment, which installs the packages too.
+        if found.any({ f => f.level == .Broken }) { return found }
+        for f in move missing_packages(dir, setup, venv, packages, from_requirements)? { found.push(f) }
+        return found
+    }
+    if on_computer {
+        found.push(without_environment(packages, ""))
+        return found
+    }
+    if setup.locked && Machine.version(command_of(setup.by)).is_none() {
+        let name = if setup.by == .Poetry { "Poetry" } else { "Pipenv" }
+        found.push(Finding { level: .Broken, what: "This project uses $name, which isn't installed", fix: .Some(how_to_get(setup.by)) })
+        return found
+    }
+    if setup.by == .Pip && !packages.is_empty() && !venv_elsewhere(dir)? {
+        let f = without_environment(packages, "python3 -m venv .venv && ${install_command(setup, ".venv", from_requirements)}")
+        // Good news about the wrong Python's packages would mislead: the right one won't have them.
+        if f.level != .Good { found.push(f) }
+    }
+    if setup.by == .Poetry && setup.locked && poetry_in_project(dir)? {
+        found.push(if wrong_python(have, wants) { no_environment("poetry install") } else { without_environment(packages, "poetry install") })
+    }
+    found
+}
+
+/// The one file that starts the project, `main.py` or `app.py`, and its text.
+fn start_file(dir: str) -> Option<(str, str)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let main = read_if_there("$dir/main.py")?
+    let app = read_if_there("$dir/app.py")?
+    if main.is_some() && app.is_some() { return .None }
+    if main is .Some(text) { return .Some(("main.py", text)) }
+    if app is .Some(text) { return .Some(("app.py", text)) }
+    .None
+}
+
+/// The port the Python project in `dir` uses, when its start file makes that plain.
+fn python_port(dir: str) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("$dir/manage.py")? { return .Some(8000) }
+    let .Some(file) = start_file(dir)? else { return .None }
+    let servers: Vec<(str, str, u64)> = [("app.run(", "Flask(", 5000), ("uvicorn.run(", "uvicorn", 8000)]
+    for server in servers {
+        if !file.1.contains(server.1) { continue }
+        let call = file.1.split(server.0).get_cloned(1) ?? ""
+        if call.is_empty() { continue }
+        let .Some(given) = call.split("port=").get_cloned(1) else { return .Some(server.2) }
+        return leading_number(given)
+    }
+    .None
+}
+
+/// Every check for the Python project in `dir`.
+pub fn check_python(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    let found = python_setup(dir)?
+    if python_port(dir)? is .Some(port) {
+        for f in move check_port(port) { found.push(f) }
+    }
+    found
+}
+
+/// The command that starts the Python project in `dir`, when that's clear.
+pub fn python_start(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let python = match installer_by_lock(dir)? {
+        .Pip => "python3",
+        .Uv => "uv run python",
+        .Poetry => "poetry run python",
+        .Pipenv => "pipenv run python",
+    }
+    if venv_in(dir)? is .Some(venv) {
+        if std.sys.Fs.exists("$dir/$venv/bin/python")? { python = "$venv/bin/python" }
+    }
+    if std.sys.Fs.exists("$dir/manage.py")? { return .Some("$python manage.py runserver") }
+    let .Some(file) = start_file(dir)? else { return .None }
+    let starts_itself = file.1.contains("app.run(") || file.1.contains("uvicorn.run(")
+    for kind in ["Flask(", "FastAPI(", "streamlit"] {
+        if file.1.contains(kind) && !starts_itself { return .None }
+    }
+    .Some("$python ${file.0}")
+}

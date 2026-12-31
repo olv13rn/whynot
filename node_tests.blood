@@ -1,0 +1,383 @@
+namespace whynot
+
+test "an old Node gets an nvm command" {
+    let m = Pretend { tools: [("node", "v18.17.0"), ("npm", "10.0.0"), ("nvm", "")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{}")?
+        put("/p/.nvmrc", "22\n")?
+        assert check_node("/p")? == [broken("Needs Node 22, but you have 18.17.0 (from .nvmrc)", "nvm install 22")]
+    }
+}
+test "without a version manager it links to the Node website" {
+    let m = Pretend { tools: [("node", "v18.17.0"), ("npm", "10.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=20\"}}")?
+        assert check_node("/p")? == [broken("Needs Node >=20, but you have 18.17.0 (from package.json)", "Install Node 20 from https://nodejs.org")]
+    }
+}
+test "a Node that fits is good" {
+    let m = Pretend { tools: [("node", "v24.14.1"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=18\"}}")?
+        assert check_node("/p")? == [good("Node 24.14.1 fits (package.json asks for >=18)")]
+    }
+}
+test "Node isn't installed" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{}")?
+        assert check_node("/p")? == [broken("Node isn't installed", "Install Node from https://nodejs.org")]
+    }
+}
+test "a mistake in package.json gives its line" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"name\": \"x\",\n  oops\n}")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 3", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "a pnpm project needs pnpm" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{}")?
+        put("/p/pnpm-lock.yaml", "")?
+        assert check_node("/p")? == [broken("This project uses pnpm, which isn't installed", "npm install -g pnpm")]
+    }
+}
+test "no packages installed" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("yarn", "1.22.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"^5\"}}")?
+        put("/p/yarn.lock", "")?
+        assert check_node("/p")? == [broken("The packages aren't installed yet", "yarn install")]
+    }
+}
+test "one package missing from node_modules" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"^5\", \"@scope/kit\": \"1\"}}")?
+        put("/p/node_modules/express/package.json", "{}")?
+        assert check_node("/p")? == [broken("1 package isn't installed: @scope/kit", "npm install")]
+    }
+}
+test "packages in a parent folder count as installed" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/repo/web/package.json", "{\"dependencies\": {\"express\": \"^5\"}}")?
+        put("/repo/node_modules/express/package.json", "{}")?
+        assert check_node("/repo/web")? == [good("Packages are installed")]
+    }
+}
+test "a busy port names the program that has it" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"next dev\"}}")?
+        assert check_node("/p")? == [unsure("Port 3000 is already used by node", "This project will pick another port by itself. Open the address it prints, not localhost:3000")]
+    }
+}
+test "the start command uses the project's package manager" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node .\", \"dev\": \"vite\"}}")?
+        put("/p/pnpm-lock.yaml", "")?
+        assert node_start("/p")? == .Some("pnpm run dev")
+    }
+}
+test "a server that can't move ports is told to free it" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"next start\"}}")?
+        assert check_node("/p")? == [unsure("Port 3000 is already used by node", "If that isn't this project already running, close it: lsof -ti tcp:3000 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "a port set in the tool's own config is not guessed" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(5173, "node")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"vite\"}}")?
+        put("/p/vite.config.ts", "export default { server: { port: 8080 } }")?
+        assert check_node("/p")? == []
+    }
+}
+test "an optional package may be missing" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"dependencies\": {\"a\": \"1\", \"fsevents\": \"2\"}, \"optionalDependencies\": {\"fsevents\": \"2\"}, \"peerDependencies\": {\"react\": \"*\"}}")?
+        put("/p/node_modules/a/package.json", "{}")?
+        assert check_node("/p")? == [good("Packages are installed")]
+    }
+}
+test "a workspace member uses the manager of the whole repository" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/r/pnpm-workspace.yaml", "packages: [web]")?
+        put("/r/web/package.json", "{\"scripts\": {\"dev\": \"node .\"}}")?
+        assert check_node("/r/web")? == [broken("This project uses pnpm, which isn't installed", "npm install -g pnpm")]
+        assert node_start("/r/web")? == .Some("pnpm run dev")
+    }
+}
+test "a member of yarn workspaces uses yarn" {
+    provide { std.sys.MemFs } {
+        put("/r/package.json", "{\"workspaces\": [\"packages/*\"]}")?
+        put("/r/yarn.lock", "")?
+        put("/r/packages/web/package.json", "{\"scripts\": {\"dev\": \"node .\"}}")?
+        assert node_start("/r/packages/web")? == .Some("yarn run dev")
+    }
+}
+test "a lock file in an unrelated parent folder is ignored" {
+    provide { std.sys.MemFs } {
+        put("/home/yarn.lock", "")?
+        put("/home/p/package.json", "{\"scripts\": {\"dev\": \"node .\"}}")?
+        assert node_start("/home/p")? == .Some("npm run dev")
+    }
+}
+test "the packageManager field decides the manager" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"packageManager\": \"pnpm@9.1.0+sha512.ab\", \"scripts\": {\"dev\": \"node .\"}}")?
+        put("/p/package-lock.json", "{}")?
+        assert node_start("/p")? == .Some("pnpm run dev")
+    }
+}
+test "with npm's lock file beside another one npm is enough" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"node .\"}}")?
+        put("/p/package-lock.json", "{}")?
+        put("/p/yarn.lock", "")?
+        assert node_start("/p")? == .Some("npm run dev")
+    }
+}
+test "Plug'n'Play packages of the whole repository count as installed" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("yarn", "4.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/r/package.json", "{\"workspaces\": [\"web\"]}")?
+        put("/r/yarn.lock", "")?
+        put("/r/.pnp.cjs", "")?
+        put("/r/web/package.json", "{\"dependencies\": {\"a\": \"1\"}}")?
+        assert check_node("/r/web")? == []
+    }
+}
+test "Node without npm is told where npm comes from" {
+    let m = Pretend { tools: [("node", "v24.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{}")?
+        assert check_node("/p")? == [broken("This project uses npm, which isn't installed", "Install Node from https://nodejs.org, which comes with npm")]
+    }
+}
+test "a newer Node than the pinned one may still work" {
+    let m = Pretend { tools: [("node", "v22.9.0"), ("npm", "10.0.0"), ("nvm", "")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{}")?
+        put("/p/.nvmrc", "v22.4.0")?
+        assert check_node("/p")? == [unsure("Made for Node v22.4.0, and you have 22.9.0 (from .nvmrc)", "If it misbehaves: nvm install 22.4.0")]
+    }
+}
+test "a Node that package.json allows is not blocked by the pinned one" {
+    let m = Pretend { tools: [("node", "v20.9.0"), ("npm", "10.0.0"), ("nvm", "")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=18\"}}")?
+        put("/p/.nvmrc", "22")?
+        assert check_node("/p")? == [
+            unsure("Made for Node 22, and you have 20.9.0 (from .nvmrc)", "If it misbehaves: nvm install 22"),
+            good("Node 20.9.0 fits (package.json asks for >=18)"),
+        ]
+    }
+}
+test "package.json may start with a byte-order mark" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "\u{feff}{}")?
+        assert check_node("/p")? == []
+    }
+}
+test "a repeated key in package.json is not a mistake" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"name\": \"a\", \"name\": \"b\", \"scripts\": {\"dev\": \"x\", \"dev\": \"next dev -p 4000\"}}")?
+        assert check_node("/p")? == []
+        assert node_start("/p")? == .Some("npm run dev")
+    }
+}
+test "odd shapes in package.json are left alone" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": [\"node >= 4\"], \"scripts\": \"none\", \"dependencies\": []}")?
+        assert check_node("/p")? == []
+        put("/p/package.json", "[]")?
+        assert check_node("/p")? == []
+    }
+}
+test "a Node too old for both the pin and package.json is reported once" {
+    let m = Pretend { tools: [("node", "v18.0.0"), ("npm", "10.0.0"), ("nvm", "")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=20\"}}")?
+        put("/p/.nvmrc", "22")?
+        assert check_node("/p")? == [broken("Needs Node 22, but you have 18.0.0 (from .nvmrc)", "nvm install 22")]
+    }
+}
+test "a port set only in .env is checked" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(48173, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node server.js\"}, \"dependencies\": {\"dotenv\": \"^16\"}}")?
+        put("/p/node_modules/dotenv/package.json", "{}")?
+        put("/p/.env", "SECRET=1\nPORT=48173\n")?
+        assert check_node("/p")? == [good("Packages are installed"), unsure("Port 48173 is already used by Python (PORT in .env)", "If that isn't this project already running, close it: lsof -ti tcp:48173 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "Node's own option for loading .env counts" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env server.js\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == [unsure("Port 4000 is already used by Python (PORT in .env)", "If that isn't this project already running, close it: lsof -ti tcp:4000 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "a port in the start command beats the one in .env" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env server.js --port 4001\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "a .env that nothing loads doesn't set the port" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node server.js\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "another settings file on the command line hides .env" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env.dev server.js\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "a port set in the terminal beats the one in .env" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")], settings: ["PORT"] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env server.js\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "settings files that disagree about the port prove nothing" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python"), (4100, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env server.js\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        put("/p/.env.local", "PORT=4100\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "vite ignores the port in .env" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"vite\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "a build step before vite doesn't make .env count" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env prepare.js && vite\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "next ignores the port in .env and keeps its own" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node"), (4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"next start\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == [unsure("Port 3000 is already used by node", "If that isn't this project already running, close it: lsof -ti tcp:3000 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "react-scripts takes its port from .env" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node"), (4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"react-scripts start\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == [unsure("Port 4000 is already used by Python (PORT in .env)", "If that isn't this project already running, close it: lsof -ti tcp:4000 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "nuxt with a port in .env isn't guessed" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node"), (4000, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"nuxt dev\"}}")?
+        put("/p/.env", "PORT=4000\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "a missing comma points at the line before too" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"a\": \"x\"\n  \"b\": 1\n}")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 3, or at the end of line 2", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "an extra comma points at the line before too" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"a\": 1,\n}")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 3, or at the end of line 2", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "blank lines are skipped to find the line before" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"a\": {}\n\n  \"b\": 1\n}")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 4, or at the end of line 2", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "a mistake inside a line names only that line" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"a\": 1 \"b\": 2\n}")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 2", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "a file that stops too early names its last line" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\n  \"a\": 1\n\n")?
+        assert check_node("/p")? == [broken("package.json has a mistake on line 2", "Fix the JSON there: look for a missing quote or comma, or an extra one")]
+    }
+}
+test "a relative folder has an end" {
+    for dir in [".", "..", "", "a/", "./a/b", "../a", "/", "//", "/p/"] { assert folders_up(dir).len() <= 3 }
+}
+test "a port set only in .env.local proves nothing" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(4100, "Python")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"start\": \"node --env-file=.env server.js\"}}")?
+        put("/p/.env", "NAME=x\n")?
+        put("/p/.env.local", "PORT=4100\n")?
+        assert check_node("/p")? == []
+    }
+}
+test "a PORT set in the terminal moves Next, Angular and Nuxt, so their usual port isn't checked" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(3000, "node"), (4200, "node")], settings: ["PORT"] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        for command in ["next dev", "ng serve", "nuxt dev"] {
+            put("/p/package.json", "{\"scripts\": {\"dev\": \"$command\"}}")?
+            assert check_node("/p")? == []
+        }
+    }
+}
+test "Vite ignores a PORT set in the terminal" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(5173, "node")], settings: ["PORT"] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"vite\"}}")?
+        assert check_node("/p")?.len() == 1
+    }
+}
+test "Vite told in its config to keep its port isn't said to pick another" {
+    let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")], ports: [(5173, "node")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"scripts\": {\"dev\": \"vite\"}}")?
+        put("/p/vite.config.js", "export default { server: { strictPort: true } }")?
+        assert check_node("/p")? == [unsure("Port 5173 is already used by node", "If that isn't this project already running, close it: lsof -ti tcp:5173 -sTCP:LISTEN | xargs kill")]
+    }
+}

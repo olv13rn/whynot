@@ -1,0 +1,86 @@
+namespace whynot
+
+test "an example file without a .env" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\n")?
+        assert check_settings("/p")? == [broken("There is no .env file, and the project comes with .env.example", "cp .env.example .env   (then fill in your own values)")]
+    }
+}
+test "names the settings missing from .env" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\nB=2\nC=3\n")?
+        put("/p/.env", "B=secret\n")?
+        assert check_settings("/p")? == [broken("2 settings are missing from .env: A, C", "Add them to .env. See .env.example for what they look like")]
+    }
+}
+test "settings from the terminal or .env.local count" {
+    let m = Pretend { settings: ["A"] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\nB=2\n")?
+        put("/p/.env.local", "B=2\n")?
+        assert check_settings("/p")? == [good("All the settings in .env.example are set")]
+    }
+}
+test "a project without an example file has nothing to compare" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/readme", "")?
+        assert check_settings("/p")? == []
+    }
+}
+test "ControlCenter on port 5000 is AirPlay" {
+    let m = Pretend { ports: [(5000, "ControlCenter")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(5000) == [unsure("Port 5000 is already used by AirPlay on your Mac", "Turn off AirPlay Receiver in System Settings > General > AirDrop & Handoff, or use another port")]
+    }
+}
+test "a setting the example leaves blank may be optional" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\nSENTRY_DSN=\n")?
+        put("/p/.env", "A=1\n")?
+        assert check_settings("/p")? == [unsure("1 setting is missing from .env: SENTRY_DSN (blank in .env.example, so it may be optional)", "Add it to .env if the project needs it")]
+    }
+}
+test "a folder called .env is not a settings file" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env/bin/python", "")?
+        assert read_if_there("/p/.env")? == .None
+    }
+}
+test "a byte-order mark is dropped from a file" {
+    provide { std.sys.MemFs } {
+        put("/p/a", "\u{feff}hi")?
+        assert read_if_there("/p/a")? == .Some("hi")
+    }
+}
+test "closing a port leaves the programs connected to it alone" {
+    let m = Pretend { ports: [(4000, "node")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(4000) == [unsure("Port 4000 is already used by node", "If that isn't this project already running, close it: lsof -ti tcp:4000 -sTCP:LISTEN | xargs kill")]
+    }
+}
+test "a port held by a container is closed through Docker" {
+    let m = Pretend { ports: [(4000, "com.docker.backend")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(4000) == [unsure("Port 4000 is already used by a Docker container", "Find it with docker ps, then stop it: docker stop NAME")]
+    }
+}
+test "without a .env, an example that is all blank may be optional" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "SENTRY_DSN=\n")?
+        assert check_settings("/p")? == [unsure("There is no .env file, and the project comes with .env.example", "cp .env.example .env   (then fill in your own values)")]
+    }
+}
+test "one missing setting is called it" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\nB=2\n")?
+        put("/p/.env", "B=2\n")?
+        assert check_settings("/p")? == [broken("1 setting is missing from .env: A", "Add it to .env. See .env.example for what it looks like")]
+    }
+}

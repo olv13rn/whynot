@@ -1,0 +1,38 @@
+namespace whynot
+
+test "reads setting names and skips comments and blanks" {
+    assert setting_names("# database\nDATABASE_URL=postgres://x\n\nPORT=3000\n") == ["DATABASE_URL", "PORT"]
+}
+test "reads names after export and around spaces" {
+    assert setting_names("export API_KEY=abc\n  DEBUG = 1\n") == ["API_KEY", "DEBUG"]
+}
+test "a line without an equals sign is not a setting" { assert setting_names("just words\n") == [] }
+test "a value may contain an equals sign" { assert setting_names("TOKEN=a=b=c\n") == ["TOKEN"] }
+test "windows line endings don't change names" { assert setting_names("A=1\r\nB=2\r\n") == ["A", "B"] }
+test "finds the settings that are missing" {
+    assert missing_from(["A", "B", "C"], ["B"]) == ["A", "C"]
+}
+test "lines inside a quoted value aren't settings" {
+    assert setting_names("KEY=\"-----BEGIN\nQUJD=\nx=y\n-----END\"\nPORT=1\n") == ["KEY", "PORT"]
+}
+test "a quoted value on one line ends there" { assert setting_names("A=\"x\"\nB='it''s'\nC=1\n") == ["A", "B", "C"] }
+test "an apostrophe inside a plain value starts no quote" { assert setting_names("A=it's\nB=1\n") == ["A", "B"] }
+test "a name and value may be split by a colon" { assert setting_names("A: 1\nB = 2\n") == ["A", "B"] }
+test "a line that only looks like a setting is skipped" { assert setting_names("see https://x.y/?a=b\n") == [] }
+test "a setting listed twice is missing once" { assert missing_from(["A", "A"], []) == ["A"] }
+test "finds settings the example leaves blank" {
+    assert blank_names("A=\nB=1\nC=\"\"\nD= # your key\nE='x'\n") == ["A", "C", "D"]
+}
+test "reads the port a .env file sets" {
+    assert port_setting("NAME=x\nPORT=48173\n") == .Some(48173)
+    assert port_setting("PORT=\"4000\"\n") == .Some(4000)
+    assert port_setting("export PORT = 4000 # web\n") == .Some(4000)
+}
+test "the last of several ports counts" { assert port_setting("PORT=1\nPORT=2\n") == .Some(2) }
+test "only a plain number under the name PORT is a port" {
+    assert port_setting("DB_PORT=5432\nPIN=1234\n") == .None
+    assert port_setting("PORT=$${WEB_PORT}\n") == .None
+    assert port_setting("PORT=/tmp/app.sock\n") == .None
+    assert port_setting("PORT=3000x\n") == .None
+    assert port_setting("# PORT=3000\nPORT=\n") == .None
+}

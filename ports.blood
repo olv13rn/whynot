@@ -1,0 +1,186 @@
+/// Working out which port a project uses, and who has it now.
+namespace whynot
+
+fn words(text: str) -> Vec<str> {
+    text.split(" ").filter { word => !word.is_empty() }
+}
+
+fn read_port(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => { return .None }, std.Overflow {} => { return .None } }
+    if n > 0 && n <= 65535 { .Some(n) } else { .None }
+}
+
+/// The separate commands in a script such as `tsc && node .`, as words.
+fn chained(command: str) -> Vec<Vec<str>> {
+    let all: Vec<Vec<str>> = []
+    let now: Vec<str> = []
+    for word in words(command) {
+        let ends = word == "&&" || word == "||" || word == "&" || word == "|" || word == ";"
+        if !ends { now.push(if word.ends_with(";") { word[0..word.len() - 1].clone() } else { word.clone() }) }
+        if ends || word.ends_with(";") {
+            all.push(std.mem.take(mut now))
+        }
+    }
+    all.push(now)
+    all
+}
+
+/// Whether a command only uses ports that belong to something else, or has a `-p` that isn't a port.
+fn is_no_server(command: Vec<str>) -> bool {
+    for name in [
+        "psql", "pg_isready", "redis-cli", "mysql", "mysqladmin", "mongosh", "mongo", "ssh", "scp", "curl", "docker",
+        "kill-port", "wait-on", "wait-port", "lsof", "mkdir", "cp", "ps", "patch", "tsc",
+    ] {
+        if command.contains(name) { return true }
+    }
+    false
+}
+
+/// The port that one command asks for by number.
+fn asked_port(command: Vec<str>) -> Option<u64> {
+    let previous = ""
+    for word in command {
+        if previous == "--port" || previous == "-p" {
+            if read_port(word) is .Some(port) { return .Some(port) }
+        }
+        for start in ["--port=", "PORT="] {
+            if word.starts_with(start) {
+                if read_port(word[start.len()..word.len()]) is .Some(port) { return .Some(port) }
+            }
+        }
+        previous = word.clone()
+    }
+    .None
+}
+
+/// Whether one command chooses its port, even by a variable that can't be read here.
+fn chooses_port(command: Vec<str>) -> bool {
+    for word in command {
+        if word == "--port" || word == "-p" || word.starts_with("--port=") || word.starts_with("PORT=") { return true }
+    }
+    false
+}
+
+/// The web tool that one command starts and what it's told to do, as in `("vite", "preview")`.
+fn web_tool(command: Vec<str>) -> Option<(str, str)> {
+    let tools: Vec<str> = ["next", "react-scripts", "nuxt", "nuxi", "vite", "astro", "ng"]
+    let tasks: Vec<str> = [
+        "dev", "start", "serve", "s", "preview", "build", "optimize", "lint", "export", "info", "telemetry", "typegen",
+        "upgrade", "test", "check", "sync", "add", "generate", "prepare", "analyze", "typecheck", "eject", "e2e",
+    ]
+    let tool = ""
+    for word in command {
+        if tool.is_empty() {
+            if tools.contains(word) { tool = word.clone() }
+        } else if tasks.contains(word) {
+            return .Some((tool, word.clone()))
+        }
+    }
+    if tool.is_empty() { .None } else { .Some((tool, "")) }
+}
+
+fn tool_port(command: Vec<str>) -> Option<u64> {
+    let .Some(found) = web_tool(command) else { return .None }
+    let task = found.1.clone()
+    let serves = task == "dev" || task == "start"
+    match found.0 {
+        "next" => if serves || task.is_empty() { .Some(3000) } else { .None },
+        "react-scripts" => if serves { .Some(3000) } else { .None },
+        "nuxt" | "nuxi" => if serves || task.is_empty() || task == "preview" { .Some(3000) } else { .None },
+        "vite" => {
+            if task == "preview" { return .Some(4173) }
+            if serves || task.is_empty() || task == "serve" { .Some(5173) } else { .None }
+        },
+        "astro" => if serves || task == "preview" { .Some(4321) } else { .None },
+        _ => if serves || task == "serve" || task == "s" { .Some(4200) } else { .None },
+    }
+}
+
+/// The port that a start command asks for, as in `vite --port 4000` or `PORT=4000 node .`.
+pub fn port_in_command(command: str) -> Option<u64> {
+    for one in chained(command) {
+        if is_no_server(one) { continue }
+        if asked_port(one) is .Some(port) { return .Some(port) }
+    }
+    .None
+}
+
+/// The port that a tool in `command` uses when nobody chooses one.
+pub fn usual_port(command: str) -> Option<u64> {
+    for one in chained(command) {
+        if is_no_server(one) || chooses_port(one) { continue }
+        if tool_port(one) is .Some(port) { return .Some(port) }
+    }
+    .None
+}
+
+/// The port that `command` will use: the one it asks for, or else its tool's usual one.
+pub fn port_for(command: str) -> Option<u64> {
+    if port_in_command(command) is .Some(port) { return .Some(port) }
+    usual_port(command)
+}
+
+/// Whether `PORT` in a `.env` file decides the port that a start command uses.
+@derive(Copy, Eq, Show)
+pub enum EnvPort { Yes, IfLoaded, Unclear, No }
+
+/// What `command` does about `PORT` in `.env`. Most web tools ignore it, and a program of the project's own sees it only
+/// if something loads the file.
+pub fn env_port_use(command: str) -> EnvPort {
+    for one in chained(command) {
+        if is_no_server(one) || tool_port(one).is_none() { continue }
+        let .Some(found) = web_tool(one) else { continue }
+        return match found.0 { "react-scripts" => .Yes, "nuxt" | "nuxi" => .Unclear, _ => .No }
+    }
+    for one in chained(command) {
+        if is_no_server(one) || chooses_port(one) { continue }
+        for runner in ["node", "nodemon", "tsx", "ts-node", "ts-node-dev", "bun", "nest"] {
+            if one.contains(runner) { return .IfLoaded }
+        }
+    }
+    .No
+}
+
+/// Whether a `PORT` set in the terminal can move the web tool in `command` off its usual port. Vite and Astro ignore it.
+pub fn follows_terminal_port(command: str) -> bool {
+    for one in chained(command) {
+        if is_no_server(one) || tool_port(one).is_none() { continue }
+        if web_tool(one) is .Some(found) { return found.0 != "vite" && found.0 != "astro" }
+    }
+    false
+}
+
+/// Whether `command` starts a tool that moves to another port when its first choice is taken.
+pub fn finds_free_port(command: str) -> bool {
+    for one in chained(command) {
+        if is_no_server(one) || tool_port(one).is_none() { continue }
+        if asked_port(one) != port_in_command(command) { continue }
+        let .Some(found) = web_tool(one) else { continue }
+        if one.contains("--strictPort") { return false }
+        return match found.0 {
+            "vite" | "astro" => true,
+            "next" | "nuxt" | "nuxi" => (found.1 == "dev" || found.1.is_empty()) && !chooses_port(one),
+            _ => false,
+        }
+    }
+    false
+}
+
+/// The program named in the output of `lsof -Fpc`.
+pub fn program_in_lsof(text: str) -> Option<str> {
+    for line in text.lines() {
+        if line.starts_with("c") && line.len() > 1 { return .Some(line[1..line.len()].clone()) }
+    }
+    .None
+}
+
+/// What normally answers on `port`, such as PostgreSQL on 5432.
+pub fn service_on(port: u64) -> Option<str> {
+    if port == 5432 { return .Some("PostgreSQL") }
+    if port == 3306 { return .Some("MySQL") }
+    if port == 6379 { return .Some("Redis") }
+    if port == 27017 { return .Some("MongoDB") }
+    if port == 5672 { return .Some("RabbitMQ") }
+    if port == 9200 { return .Some("Elasticsearch") }
+    .None
+}

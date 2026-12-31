@@ -1,0 +1,6 @@
+Package {
+    name: "whynot"
+    version: "0.1.0"
+    entry: "whynot.main"
+    deps: [Dep { name: "toml", source: .Blood }]
+}

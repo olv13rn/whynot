@@ -1,0 +1,26 @@
+namespace whynot
+
+/// A pretend computer for tests.
+struct Pretend { tools: Vec<(str, str)> = [], ports: Vec<(u64, str)> = [], settings: Vec<str> = [], python_packages: Option<Vec<str>> = .Some([]) }
+
+layer Machine.Fake(m: Pretend): Machine {
+    fn version(tool: str) -> Option<str> {
+        for t in m.tools { if t.0 == tool { return .Some(t.1.clone()) } }
+        .None
+    }
+    fn port_user(port: u64) -> Option<str> {
+        for p in m.ports { if p.0 == port { return .Some(p.1.clone()) } }
+        .None
+    }
+    fn has_setting(name: str) -> bool { m.settings.contains(name) }
+    fn python_packages() -> Option<Vec<str>> { m.python_packages.clone() }
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+fn broken(what: str, fix: str) -> Finding { Finding { level: .Broken, what: what.clone(), fix: .Some(fix.clone()) } }
+fn unsure(what: str, fix: str) -> Finding { Finding { level: .Unsure, what: what.clone(), fix: .Some(fix.clone()) } }
+fn good(what: str) -> Finding { Finding { level: .Good, what: what.clone() } }

@@ -1,0 +1,194 @@
+/// The real computer: asking about its tools and ports, and running a program.
+namespace whynot
+
+const SECOND: u64 = 1000000000
+
+/// How long a tool may take to answer a question about itself.
+const ANSWER_TIME: u64 = 10 * SECOND
+
+/// How much of a program's error output `run_live` keeps.
+const KEEP: u64 = 65536
+
+/// How long a program has to stop by itself after Ctrl-C before it's told again.
+const STOP_TIME: u64 = 3 * SECOND
+
+/// How a program that `run_live` started came to an end.
+@derive(Eq, Show)
+pub struct Ending { ok: bool, stopped: bool = false, errors: str = "" }
+
+/// What the program at `path` prints, or `.None` if it fails or takes too long.
+fn answer_of(path: str, args: Vec<str>, dir: str) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.args = args.clone()
+    cmd.cwd = dir.clone()
+    cmd.timeout_ns = ANSWER_TIME
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { return .None } }
+    if !out.timed_out && out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
+}
+
+/// The path of `tool` on `PATH`. A file from the project in `dir` doesn't count, unless it's a Python: that's how
+/// an environment the person has turned on shows up.
+fn find_tool(tool: str, dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    for folder in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
+        if !folder.starts_with("/") || in_project(folder, dir) && !tool.starts_with("python") { continue }
+        if std.sys.which("$folder/$tool", .AllowScripts) is .Some(path) { return .Some(path) }
+    }
+    .None
+}
+
+fn in_project(path: str, dir: str) -> bool { path.starts_with("$dir/") }
+
+/// Whether nvm is set up. It's a function in the person's shell, so there is no program to find.
+fn has_nvm() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let places = ["/opt/homebrew/opt/nvm", "/usr/local/opt/nvm"].to_vec()
+    if std.sys.Env.var("NVM_DIR") is .Some(dir) { places.push(dir) }
+    if std.sys.Env.var("HOME") is .Some(home) { places.push("$home/.nvm") }
+    for place in places {
+        if std.sys.Fs.exists("$place/nvm.sh") ?? false { return true }
+    }
+    false
+}
+
+/// Whether there is a file at the end of `path` once links are followed. `Fs.exists` says yes to a broken link.
+fn really_there(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => { return false } }
+    std.sys.Fs.exists(real) ?? false
+}
+
+/// The version of the virtual environment that has the Python at `path`: `.None` if that file is gone, and empty
+/// if the environment doesn't say.
+///
+/// This reads its settings file: the Python itself is a file in the project, so running it could run anything.
+fn environment_version(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !really_there(path) { return .None }
+    let bin = std.path.parent(path) ?? ""
+    let root = std.path.parent(bin) ?? ""
+    let text = std.sys.Fs.read_text("$root/pyvenv.cfg") ?? ""
+    for line in text.lines() {
+        let at = line.find("=") catch { std.NotFound {} => { continue } }
+        let name = line[0..at].clone().trim()
+        if name == "version" || name == "version_info" {
+            return .Some("Python ${line[at + 1..line.len()].clone().trim()}")
+        }
+    }
+    .Some("")
+}
+
+/// Prints the names of Python's packages, and the person's own ones, which `-I` leaves out. Nothing is imported.
+/// A package whose record is damaged often still works, so it's listed by the name of its folder.
+const LIST_PACKAGES: str = "import site, sys
+from importlib import metadata
+places = list(sys.path)
+if sys.prefix == sys.base_prefix: places.append(site.getusersitepackages())
+for package in metadata.distributions(path=places):
+    folder = getattr(package, '_path', None)
+    name = package.metadata.get('Name') or (folder and folder.name.split('-')[0])
+    if name: print(name)
+"
+
+/// Whether asking `tool` for its version is safe. Asking npm, yarn or pnpm can run a file from the project or
+/// download one, so those are only looked for.
+fn can_ask(tool: str) -> bool {
+    if tool.starts_with("python") { return true }
+    for name in ["node", "uv", "poetry", "pipenv", "pyenv"] {
+        if tool == name { return true }
+    }
+    false
+}
+
+/// Answers about this computer, for the project in the absolute folder `dir`.
+///
+/// `version` is `.None` for a tool that is there but fails, and empty for one that `can_ask` rules out.
+pub layer Machine.Live(dir: str): Machine needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn version(tool: str) -> Option<str> {
+        if tool == "nvm" { return if has_nvm() { .Some("") } else { .None } }
+        if tool.contains("/") { return environment_version(tool) }
+        let .Some(path) = find_tool(tool, dir) else { return .None }
+        if in_project(path, dir) { return environment_version(path) }
+        if !can_ask(tool) { return .Some("") }
+        let .Some(printed) = answer_of(path, ["--version"], dir) else { return .None }
+        .Some(printed.trim())
+    }
+    fn port_user(port: u64) -> Option<str> {
+        let path = find_tool("lsof", dir) ?? "/usr/sbin/lsof"
+        let .Some(printed) = answer_of(path, ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpc"], dir) else { return .None }
+        program_in_lsof(printed)
+    }
+    fn has_setting(name: str) -> bool { std.sys.Env.var(name).is_some() }
+    fn python_packages() -> Option<Vec<str>> {
+        let .Some(path) = find_tool("python3", dir) else { return .None }
+        if in_project(path, dir) { return .None }
+        let .Some(printed) = answer_of(path, ["-I", "-c", LIST_PACKAGES], dir) else { return .None }
+        .Some(printed.lines().filter { name => !name.is_empty() })
+    }
+}
+
+/// Run `cmd` with its output on screen as it comes, and keep the end of what it writes to stderr.
+///
+/// Ctrl-C reaches the program too, so this waits for it to stop instead of leaving it behind.
+pub fn run_live(cmd: std.sys.Command) -> Ending needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup])?
+    defer std.sys.Signals.close(move signals)?
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+    let kept = std.bytes.Bytes.new()
+    let open = true
+    let showing = true
+    let stopped = false
+    let waited: u64 = 0
+    let exit = loop {
+        let chunk = std.bytes.Bytes.new()
+        let quiet = false
+        if open {
+            let n = child.read_stderr_within(mut chunk, SECOND / 10) catch {
+                std.sys.IoError { kind: .TimedOut, .. } => { quiet = true; 0 },
+                std.sys.IoError { .. } => 0,
+            }
+            if n > 0 {
+                if showing {
+                    std.sys.Stdio.write_err_bytes(chunk.view_of()) catch { std.sys.IoError { .. } => { showing = false } }
+                }
+                kept.push_bytes(chunk.view_of())
+                if kept.len() > 2 * KEEP { kept = tail_of(kept) }
+                continue
+            }
+            if !quiet { open = false }
+        } else {
+            let ended = child.wait_within(SECOND / 10) catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+            if ended is .Some(exit) { break exit }
+        }
+        let ended = child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if ended is .Some(exit) { break exit }
+        let told = std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }
+        if told is .Some(signal) {
+            stopped = true
+            if signal != .Int { tell(child.pid(), signal) }
+        }
+        if stopped {
+            waited += SECOND / 10
+            if waited == STOP_TIME { tell(child.pid(), .Term) }
+        }
+    }
+    child.abort()
+    if kept.len() > KEEP { kept = tail_of(kept) }
+    let ok = exit is .Code { code: 0 }
+    Ending { ok, stopped: stopped || exit is .Signal { number: 2 }, errors: kept.into_str_lossy() }
+}
+
+/// The last `KEEP` bytes of `kept`.
+fn tail_of(kept: std.bytes.Bytes) -> std.bytes.Bytes {
+    let end = std.bytes.Bytes.new()
+    end.push_bytes(kept.view_range(kept.len() - std.num.min(KEEP, kept.len()), kept.len()))
+    end
+}
+
+fn tell(pid: u32, signal: std.sys.Signal) needs { std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.kill(pid.to_u64(), signal.number()) catch {
+        _ => std.sys.Stdio.eprintln("whynot: I couldn't tell the program to stop. Its number is $pid"),
+    }
+}

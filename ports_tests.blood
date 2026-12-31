@@ -1,0 +1,67 @@
+namespace whynot
+
+test "reads a port after a space" { assert port_in_command("vite --port 4000") == .Some(4000) }
+test "reads a port after an equals sign" { assert port_in_command("vite --port=4000 --host") == .Some(4000) }
+test "reads a short port option" { assert port_in_command("next dev -p 4001") == .Some(4001) }
+test "reads a port set before the command" { assert port_in_command("PORT=4002 node server.js") == .Some(4002) }
+test "a command without a port has none" { assert port_in_command("node server.js") == .None }
+test "a -p that isn't a number is not a port" { assert port_in_command("tsc -p tsconfig.json") == .None }
+
+test "knows the usual port of common tools" {
+    assert usual_port("next dev") == .Some(3000)
+    assert usual_port("vite") == .Some(5173)
+    assert usual_port("astro dev") == .Some(4321)
+    assert usual_port("ng serve") == .Some(4200)
+}
+test "building with vite uses no port" { assert usual_port("vite build") == .None }
+test "a tool's name inside another word doesn't count" { assert usual_port("node next-steps.js") == .None }
+
+test "reads the program that has a port" { assert program_in_lsof("p1332\ncControlCenter\nf11\n") == .Some("ControlCenter") }
+test "no lsof output means no program" { assert program_in_lsof("") == .None }
+test "names the database that usually answers on a port" {
+    assert service_on(5432) == .Some("PostgreSQL")
+    assert service_on(1234) == .None
+}
+test "each command in a chain is read by itself" {
+    assert port_for("tsc -p 3 && next dev") == .Some(3000)
+    assert port_for("vite build && node server.js") == .None
+    assert port_for("next build && next start -p 4000") == .Some(4000)
+    assert port_for("npm run build && next start") == .Some(3000)
+}
+test "a tool's other commands use no port" {
+    assert usual_port("next lint") == .None
+    assert usual_port("astro check") == .None
+    assert usual_port("ng test") == .None
+    assert usual_port("react-scripts test") == .None
+    assert usual_port("nuxt generate") == .None
+}
+test "previewing with vite uses another port" { assert usual_port("vite preview") == .Some(4173) }
+test "options before a subcommand don't hide it" { assert usual_port("vite --mode x build") == .None }
+test "a port given to a client isn't the project's" {
+    assert port_for("psql -p 5432 -f seed.sql && node .") == .None
+    assert port_for("redis-cli -p 6379 ping && vite") == .Some(5173)
+    assert port_for("mkdir -p 2024 && node .") == .None
+    assert port_for("kill-port --port 3000 && node .") == .None
+}
+test "a port that comes from a variable isn't guessed" {
+    assert port_for("next dev -p $$PORT") == .None
+    assert port_for("vite --port=$${PORT:-4000}") == .None
+}
+test "knows which tools move to a free port by themselves" {
+    assert finds_free_port("next dev")
+    assert finds_free_port("vite --port 4000")
+    assert finds_free_port("astro dev")
+    assert !finds_free_port("next dev -p 4000")
+    assert !finds_free_port("next start")
+    assert !finds_free_port("vite --strictPort")
+    assert !finds_free_port("node server.js")
+}
+test "a port asked for by one command isn't mixed up with another's tool" {
+    assert port_for("next dev & node api.js --port 4000") == .Some(4000)
+    assert !finds_free_port("next dev & node api.js --port 4000")
+}
+test "a tool told to keep its port doesn't pick another" {
+    assert finds_free_port("nuxt dev")
+    assert !finds_free_port("nuxt dev --strictPort")
+    assert !finds_free_port("vite --strictPort")
+}

@@ -1,0 +1,539 @@
+namespace whynot
+
+test "reads package names from requirements" {
+    assert required_packages("flask==3.0\n# a comment\nrequests>=2,<3\nuvicorn[standard]\nDjango ~= 5.0  # web\n") == ["flask", "requests", "uvicorn", "Django"]
+}
+test "skips options, links and packages for other systems" {
+    assert required_packages("-r base.txt\n--index-url https://x\ngit+https://x/y.git\npywin32; sys_platform == 'win32'\n./local\n") == []
+}
+test "an old Python gets a pyenv command" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("pyenv", "pyenv 2.4")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\nrequires-python = \">=3.11\"\n")?
+        assert check_python("/p")? == [broken("Needs Python >=3.11, but you have 3.9.6 (from pyproject.toml)", "pyenv install 3.11 && pyenv local 3.11")]
+    }
+}
+test "reads the Python version a Poetry project asks for" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.12\"\n")?
+        assert check_python("/p")? == [broken("Needs Python ^3.12, but you have 3.9.6 (from pyproject.toml)", "Install Python 3.12 from https://www.python.org/downloads")]
+    }
+}
+test "the project's own Python is checked before the computer's" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("/p/.venv/bin/python", "Python 3.12.1")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.12\n")?
+        put("/p/.venv/bin/python", "")?
+        assert check_python("/p")? == [good("Python 3.12.1 fits (.python-version asks for 3.12)")]
+    }
+}
+test "Python isn't installed" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "")?
+        assert check_python("/p")? == [broken("Python isn't installed", "Install Python from https://www.python.org/downloads")]
+    }
+}
+test "a mistake in pyproject.toml gives its line" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nname = oops\n")?
+        assert check_python("/p")? == [broken("pyproject.toml has a mistake on line 2", "Fix the TOML there: text values need quotes")]
+    }
+}
+test "requirements without a virtual environment" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "a uv project without a virtual environment" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("uv", "uv 0.9")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "uv sync")]
+    }
+}
+test "a package missing from the virtual environment" {
+    let m = Pretend { tools: [("/p/.venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "python-dotenv\nflask\nPyYAML\n")?
+        put("/p/.venv/bin/python", "")?
+        put("/p/.venv/lib/python3.12/site-packages/python_dotenv-1.0.1.dist-info/METADATA", "")?
+        put("/p/.venv/lib/python3.12/site-packages/pyyaml-6.0.dist-info/METADATA", "")?
+        assert check_python("/p")? == [broken("1 package isn't installed: flask", ".venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "a Django project starts with manage.py" {
+    provide { std.sys.MemFs } {
+        put("/p/manage.py", "")?
+        put("/p/.venv/bin/python", "")?
+        assert python_start("/p")? == .Some(".venv/bin/python manage.py runserver")
+    }
+}
+
+/// A pretend computer with a Python that fits everything, in the terminal and in `/p/.venv`.
+fn with_python() -> Pretend {
+    Pretend { tools: [("python3", "Python 3.12.0"), ("/p/.venv/bin/python", "Python 3.12.0")] }
+}
+
+/// Put a virtual environment holding `packages` (as `name-version`) in `venv`.
+fn put_venv(venv: str, packages: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$venv/bin/python", "")?
+    put("$venv/lib/python3.12/site-packages/pip-25.3.dist-info/METADATA", "")?
+    for package in packages { put("$venv/lib/python3.12/site-packages/$package.dist-info/METADATA", "")? }
+}
+
+test "a virtual environment called venv counts" {
+    let m = Pretend { tools: [("/p/venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\nrequests\n")?
+        put_venv("/p/venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [broken("1 package isn't installed: requests", "venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "says so when every Python package is there" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put_venv("/p/.venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [good("Packages are installed")]
+    }
+}
+test "package names match whatever their case, dashes, dots and underscores" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "Zope.Interface\nruamel-yaml\ntyping_extensions\nFlask__SQLAlchemy\nold-style\n")?
+        put_venv("/p/.venv", ["zope_interface-7.0", "ruamel.yaml-0.18", "typing_extensions-4.1", "flask_sqlalchemy-3.1"])?
+        put("/p/.venv/lib/python3.12/site-packages/Old_Style-1.0-py3.12.egg-info/PKG-INFO", "")?
+        assert check_python("/p")? == [good("Packages are installed")]
+    }
+}
+test "none of the Python packages are installed" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\nrequests\n")?
+        put_venv("/p/.venv", [])?
+        assert check_python("/p")? == [broken("The packages aren't installed yet", ".venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "a virtual environment whose Python is gone" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put("/p/.venv/pyvenv.cfg", "home = /gone\n")?
+        assert check_python("/p")? == [broken("The virtual environment in .venv is broken: its Python is gone", "python3 -m venv --clear .venv && .venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "a virtual environment made with an old Python" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("/p/.venv/bin/python", "Python 3.9.6")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\n")?
+        put("/p/.venv/bin/python", "")?
+        assert check_python("/p")? == [broken("Needs Python >=3.11, but .venv has 3.9.6 (from pyproject.toml)", "python3 -m venv --clear .venv && .venv/bin/pip install -e .")]
+    }
+}
+test "an environment that also uses the computer's packages can't be judged" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put_venv("/p/.venv", [])?
+        put("/p/.venv/pyvenv.cfg", "include-system-site-packages = true\n")?
+        assert check_python("/p")? == []
+    }
+}
+test "an environment that is already active can't be judged" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")], settings: ["CONDA_PREFIX"] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == []
+    }
+}
+test "a virtual environment in a parent folder can't be judged" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/api/requirements.txt", "flask\n")?
+        put_venv("/p/.venv", [])?
+        assert check_python("/p/api")? == []
+    }
+}
+test "requirements with nothing to install need no virtual environment" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "# nothing yet\n\n")?
+        assert check_python("/p")? == []
+    }
+}
+test "packages listed in pyproject.toml are checked" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\ndependencies = [\"flask>=3\", \"httpx[http2]\", \"tomli; python_version < '3.11'\"]\n")?
+        put_venv("/p/.venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [broken("1 package isn't installed: httpx", ".venv/bin/pip install -e .")]
+    }
+}
+test "packages listed in pyproject.toml without a virtual environment" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\ndependencies = [\"flask>=3\"]\n")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "python3 -m venv .venv && .venv/bin/pip install -e .")]
+    }
+}
+test "a pyproject.toml that only holds tool settings needs no packages" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.ruff]\nline-length = 100\n")?
+        assert check_python("/p")? == []
+    }
+}
+test "a uv project gets a uv command for a missing package" {
+    let m = Pretend { tools: [("uv", "uv 0.9"), ("/p/.venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\ndependencies = [\"flask\", \"httpx\"]\n")?
+        put("/p/uv.lock", "")?
+        put_venv("/p/.venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [broken("1 package isn't installed: httpx", "uv sync")]
+    }
+}
+test "uv fetches the right Python itself" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("uv", "uv 0.9")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.12\"\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "uv sync")]
+    }
+}
+test "a uv project without uv" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [broken("This project uses uv, which isn't installed", "Install uv from https://docs.astral.sh/uv")]
+    }
+}
+test "a Poetry project gets a Poetry command for a missing package" {
+    let m = Pretend { tools: [("poetry", "Poetry 2.1"), ("/p/.venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.12\"\nflask = \"^3\"\nrequests = {version = \"^2\", extras = [\"socks\"]}\nredis = {version = \"^5\", optional = true}\ncolorama = {version = \"*\", markers = \"sys_platform == 'win32'\"}\n")?
+        put("/p/poetry.lock", "")?
+        put_venv("/p/.venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [good("Python 3.12.0 fits (pyproject.toml asks for ^3.12)"), broken("1 package isn't installed: requests", "poetry install")]
+    }
+}
+test "Poetry can keep its environment elsewhere, so a missing one says nothing" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("poetry", "Poetry 2.1")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\npython = \"^3.12\"\nflask = \"^3\"\n")?
+        put("/p/poetry.lock", "")?
+        assert check_python("/p")? == []
+    }
+}
+test "Poetry told to use the project folder has to have made it" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("poetry", "Poetry 2.1")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\nflask = \"^3\"\n")?
+        put("/p/poetry.toml", "[virtualenvs]\nin-project = true\n")?
+        put("/p/poetry.lock", "")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "poetry install")]
+    }
+}
+test "a Poetry project without Poetry" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\nflask = \"^3\"\n")?
+        put("/p/poetry.lock", "")?
+        assert check_python("/p")? == [broken("This project uses Poetry, which isn't installed", "Install Poetry from https://python-poetry.org/docs")]
+    }
+}
+test "a Pipenv project gets a Pipenv command for a missing package" {
+    let m = Pretend { tools: [("pipenv", "pipenv 2025.0"), ("/p/.venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/Pipfile", "[packages]\nflask = \"*\"\nrequests = \"*\"\n[requires]\npython_version = \"3.12\"\n")?
+        put_venv("/p/.venv", ["flask-3.0.0"])?
+        assert check_python("/p")? == [good("Python 3.12.0 fits (Pipfile asks for 3.12)"), broken("1 package isn't installed: requests", "pipenv install")]
+    }
+}
+test "a Pipenv project without Pipenv" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/Pipfile", "[packages]\nflask = \"*\"\n")?
+        assert check_python("/p")? == [broken("This project uses Pipenv, which isn't installed", "Install Pipenv from https://pipenv.pypa.io")]
+    }
+}
+test "a small difference from .python-version says nothing" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.12.9\n")?
+        assert check_python("/p")? == []
+    }
+}
+test "the first Python in .python-version is the main one" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.12\n3.9\n")?
+        assert check_python("/p")? == [good("Python 3.12.0 fits (.python-version asks for 3.12)")]
+    }
+}
+test "pyenv is asked to install the version it lacks" {
+    let m = Pretend { tools: [("pyenv", "pyenv 2.4")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.12.9\n")?
+        assert check_python("/p")? == [broken("Python 3.12.9 isn't installed (from .python-version)", "pyenv install 3.12.9")]
+    }
+}
+test "Python limits without a patch number mean its first release" {
+    let m = Pretend { tools: [("python3", "Python 3.8.5")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">3.8, <=3.12\"\n")?
+        assert check_python("/p")? == [good("Python 3.8.5 fits (pyproject.toml asks for >3.8, <=3.12)")]
+        put("/p/pyproject.toml", "[project]\nrequires-python = \"<=3.8\"\n")?
+        assert check_python("/p")? == [broken("Needs Python <=3.8, but you have 3.8.5 (from pyproject.toml)", "Install a Python version that fits <=3.8 from https://www.python.org/downloads")]
+    }
+}
+
+test "a plain main.py is the start" {
+    provide { std.sys.MemFs } {
+        put("/p/main.py", "print('hi')\n")?
+        assert python_start("/p")? == .Some("python3 main.py")
+        put("/p/venv/bin/python", "")?
+        assert python_start("/p")? == .Some("venv/bin/python main.py")
+    }
+}
+test "a plain app.py is the start" {
+    provide { std.sys.MemFs } {
+        put("/p/app.py", "app = Flask(__name__)\napp.run(debug=True)\n")?
+        put("/p/uv.lock", "")?
+        assert python_start("/p")? == .Some("uv run python app.py")
+    }
+}
+test "Poetry and Pipenv start a project in their own environment" {
+    provide { std.sys.MemFs } {
+        put("/p/main.py", "print('hi')\n")?
+        put("/p/poetry.lock", "")?
+        assert python_start("/p")? == .Some("poetry run python main.py")
+        put("/q/main.py", "print('hi')\n")?
+        put("/q/Pipfile", "")?
+        assert python_start("/q")? == .Some("pipenv run python main.py")
+    }
+}
+test "main.py next to app.py is not clear" {
+    provide { std.sys.MemFs } {
+        put("/p/main.py", "")?
+        put("/p/app.py", "")?
+        assert python_start("/p")? == .None
+    }
+}
+test "a web app that never starts itself is not clear" {
+    provide { std.sys.MemFs } {
+        put("/p/main.py", "from fastapi import FastAPI\napp = FastAPI()\n")?
+        assert python_start("/p")? == .None
+        put("/q/app.py", "import streamlit as st\nst.write('hi')\n")?
+        assert python_start("/q")? == .None
+    }
+}
+test "a Python folder without a start file has no start" {
+    provide { std.sys.MemFs } {
+        put("/p/setup.py", "")?
+        assert python_start("/p")? == .None
+    }
+}
+test "an environment that uv made without pip gets a uv command" {
+    let m = Pretend { tools: [("uv", "uv 0.9"), ("/p/.venv/bin/python", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\nhttpx\n")?
+        put("/p/.venv/bin/python", "")?
+        put("/p/.venv/lib/python3.12/site-packages/flask-3.0.0.dist-info/METADATA", "")?
+        assert check_python("/p")? == [broken("1 package isn't installed: httpx", "uv pip install --python .venv/bin/python -r requirements.txt")]
+    }
+}
+test "an old virtual environment when the computer's Python is old too" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("/p/venv/bin/python", "Python 3.9.6")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\n")?
+        put("/p/venv/bin/python", "")?
+        assert check_python("/p")? == [broken("Needs Python >=3.11, but venv has 3.9.6 (from pyproject.toml)", "Install Python 3.11 from https://www.python.org/downloads, then: python3 -m venv --clear venv && venv/bin/pip install -e .")]
+    }
+}
+test "a mistake in a Pipfile gives its line" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("pipenv", "pipenv 2025.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/Pipfile", "[packages]\nflask = *\n")?
+        assert check_python("/p")? == [broken("Pipfile has a mistake on line 2", "Fix the TOML there: text values need quotes")]
+    }
+}
+test "a Django project checks port 8000" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")], ports: [(8000, "node")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/manage.py", "")?
+        assert check_python("/p")? == check_port(8000)
+        assert check_port(8000).len() == 1
+    }
+}
+test "a Flask app checks the port it asks for, or 5000" {
+    provide { std.sys.MemFs } {
+        put("/p/app.py", "app = Flask(__name__)\napp.run(debug=True)\n")?
+        assert python_port("/p")? == .Some(5000)
+        put("/p/app.py", "app = Flask(__name__)\napp.run(port=5050)\n")?
+        assert python_port("/p")? == .Some(5050)
+    }
+}
+test "a port that is worked out while running can't be judged" {
+    provide { std.sys.MemFs } {
+        put("/p/app.py", "app = Flask(__name__)\napp.run(port=int(os.environ['PORT']))\n")?
+        assert python_port("/p")? == .None
+        put("/p/app.py", "print('no server')\n")?
+        assert python_port("/p")? == .None
+    }
+}
+test "a plain name keeps its parts apart" { assert plain_name("Flask__SQL.Alchemy") == "flask-sql-alchemy" }
+test "a mistake in pyproject.toml stops guesses about packages" {
+    let m = with_python()
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry]\nname = oops\n")?
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("pyproject.toml has a mistake on line 2", "Fix the TOML there: text values need quotes")]
+    }
+}
+
+/// A pretend computer with a Python that has `packages` for every project, and no `.venv`.
+fn with_packages(packages: Option<Vec<str>>) -> Pretend {
+    Pretend { tools: [("python3", "Python 3.12.0")], python_packages: packages.clone() }
+}
+fn whole_computer() -> Finding { good("Packages are installed (for the whole computer, not in a virtual environment)") }
+
+test "packages installed for the whole computer are fine" {
+    let m = with_packages(.Some(["requests", "pyyaml", "pip"]))
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "requests>=2.28\nPyYAML>=6.0\n")?
+        assert check_python("/p")? == [whole_computer()]
+    }
+}
+test "a package missing from the whole computer is named" {
+    let m = with_packages(.Some(["requests"]))
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "requests\nflask\n")?
+        assert check_python("/p")? == [broken("1 package isn't installed: flask", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "packages may be missing when the computer's list can't be read" {
+    let m = with_packages(.None)
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [unsure("The packages may not be installed: there is no virtual environment", "python3 -m venv .venv && .venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "the computer's packages don't count when the project has its own environment" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("/p/.venv/bin/python", "Python 3.12.0")], python_packages: .Some(["flask"]) }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put_venv("/p/.venv", [])?
+        assert check_python("/p")? == [broken("The packages aren't installed yet", ".venv/bin/pip install -r requirements.txt")]
+    }
+}
+test "packages found in an active environment are fine" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")], settings: ["CONDA_PREFIX"], python_packages: .Some(["flask"]) }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [good("Packages are installed")]
+    }
+}
+test "a uv project runs with the computer's packages, even without uv" {
+    let m = with_packages(.Some(["flask"]))
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\ndependencies = [\"flask\"]\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [good("Python 3.12.0 fits (pyproject.toml asks for >=3.11)"), whole_computer()]
+    }
+}
+test "a uv project needs its own environment when the computer's Python is too old" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("uv", "uv 0.9")], python_packages: .Some(["flask"]) }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\ndependencies = [\"flask\"]\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "uv sync")]
+    }
+}
+test "a uv project may lack packages when the computer's list can't be read" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0"), ("uv", "uv 0.9")], python_packages: .None }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\ndependencies = [\"flask\"]\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [unsure("The packages may not be installed: there is no virtual environment", "uv sync")]
+    }
+}
+test "a Poetry project runs with the computer's packages" {
+    let m = with_packages(.Some(["flask"]))
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[tool.poetry.dependencies]\nflask = \"^3\"\n")?
+        put("/p/poetry.lock", "")?
+        assert check_python("/p")? == [whole_computer()]
+    }
+}
+test "a requirements file from pip-compile is read whole" {
+    let text = "#\n# This file is autogenerated by pip-compile\n#\ncolorama==0.4.6 ; sys_platform == \"win32\"\n    # via -r requirements.in\nflask[async]==3.1.0 \\\n    --hash=sha256:0000 \\\n    --hash=sha256:1111\n    # via -r requirements.in\nruamel.yaml==0.18.6\n"
+    assert required_packages(text) == ["flask", "ruamel.yaml"]
+}
+test "an environment whose version can't be told isn't called broken" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.11\n")?
+        put("/p/requirements.txt", "flask\nrequests\n")?
+        put_venv("/p/env", ["flask-3.0.0"])?
+        assert check_python("/p")? == [broken("1 package isn't installed: requests", "env/bin/pip install -r requirements.txt")]
+    }
+}
+test "an environment that has python3 but no python isn't called broken" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.venv/pyvenv.cfg", "home = /x\n")?
+        put("/p/.venv/bin/python3", "")?
+        assert check_python("/p")? == []
+    }
+}
+test "an environment is still checked when the computer has no Python of its own" {
+    let m = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put_venv("/p/env", ["flask-3.0.0"])?
+        assert check_python("/p")? == [good("Packages are installed")]
+    }
+}
+test "a Python version we can't read isn't compared" {
+    for printed in ["", "Python", "Python 3", "pyenv: version 3.9 is missing"] {
+        let m = Pretend { tools: [("python3", printed.clone())] }
+        provide { std.sys.MemFs, Machine.Fake(m) } {
+            put("/p/.python-version", "3.11\n")?
+            put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\n")?
+            assert check_python("/p")? == []
+        }
+    }
+}
+test "packages of the wrong Python don't count as installed" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6")], python_packages: .Some(["flask"]) }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.python-version", "3.11\n")?
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("Needs Python 3.11, but you have 3.9.6 (from .python-version)", "Install Python 3.11 from https://www.python.org/downloads")]
+    }
+}
+test "a uv project that needs another Python is sure to need its environment" {
+    let m = Pretend { tools: [("python3", "Python 3.9.6"), ("uv", "")], python_packages: .None }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nrequires-python = \">=3.11\"\ndependencies = [\"flask\"]\n")?
+        put("/p/uv.lock", "")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "uv sync")]
+    }
+}
+test "an environment whose Python is a link to nowhere is broken" {
+    let m = Pretend { tools: [("python3", "Python 3.12.0")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        put("/p/.venv/pyvenv.cfg", "home = /gone\n")?
+        std.sys.Fs.make_dir_all("/p/.venv/bin")?
+        std.sys.Fs.symlink("/gone/python3.12", "/p/.venv/bin/python")?
+        std.sys.Fs.symlink("python", "/p/.venv/bin/python3")?
+        assert check_python("/p")? == [broken("The virtual environment in .venv is broken: its Python is gone", "python3 -m venv --clear .venv && .venv/bin/pip install -r requirements.txt")]
+    }
+}

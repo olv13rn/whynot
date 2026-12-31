@@ -1,0 +1,22 @@
+/// The packages a project asks for by name, which are the only ones it's safe to tell someone to install.
+namespace whynot
+
+/// Every package that the project in `dir` lists, for Node and Python together.
+pub fn listed_packages(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let text = read_if_there("$dir/package.json")? ?? "{}"
+    if (try std.json.Value.parse(text)) is .Ok(package) {
+        for group in ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"] {
+            for name in names_under(package, group) { names.push(name.clone()) }
+        }
+    }
+    for name in required_packages(read_if_there("$dir/requirements.txt")? ?? "") { names.push(name.clone()) }
+    let mistakes: Vec<Finding> = []
+    if read_toml(dir, "pyproject.toml", mut mistakes)? is .Some(project) {
+        for name in packages_in_project(project) { names.push(name.clone()) }
+    }
+    if read_toml(dir, "Pipfile", mut mistakes)? is .Some(pipfile) {
+        for name in packages_under(pipfile, "packages") { names.push(name.clone()) }
+    }
+    names
+}

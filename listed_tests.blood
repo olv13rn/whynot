@@ -1,0 +1,27 @@
+namespace whynot
+
+test "lists every kind of Node dependency" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"^5\"}, \"devDependencies\": {\"vite\": \"^7\"}, \"optionalDependencies\": {\"fsevents\": \"2\"}, \"peerDependencies\": {\"react\": \"19\"}}")?
+        assert listed_packages("/p")? == ["express", "vite", "fsevents", "react"]
+    }
+}
+test "lists Python requirements" {
+    provide { std.sys.MemFs } {
+        put("/p/requirements.txt", "flask==3.0\nPyYAML\n")?
+        assert listed_packages("/p")? == ["flask", "PyYAML"]
+    }
+}
+test "lists both halves of a mixed project" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{\"dependencies\": {\"express\": \"^5\"}}")?
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\ndependencies = [\"flask>=3\"]\n")?
+        assert listed_packages("/p")? == ["express", "flask"]
+    }
+}
+test "lists nothing when package.json can't be read" {
+    provide { std.sys.MemFs } {
+        put("/p/package.json", "{ oops")?
+        assert listed_packages("/p")? == []
+    }
+}

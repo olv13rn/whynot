@@ -1,0 +1,519 @@
+/// Turning a crash message into plain English.
+///
+/// Each check looks for the exact shape a tool prints, because a wrong explanation is worse than none.
+/// A name that only appears in a crash is never put in an install command: it may be the project's own file, or a stranger's package.
+namespace whynot
+
+/// What went wrong and what to do about it.
+@derive(Eq, Show)
+pub struct Crash { what: str, fix: str }
+
+const NODE_TOOLS: [str; 30] = [
+    "vite", "next", "nuxt", "nuxi", "astro", "ng", "tsc", "tsx", "ts-node", "nodemon", "webpack", "rollup", "esbuild", "parcel", "turbo",
+    "eslint", "prettier", "jest", "vitest", "mocha", "react-scripts", "concurrently", "cross-env", "rimraf", "prisma", "expo", "gatsby",
+    "remix", "svelte-kit", "wrangler",
+]
+
+const PYTHON_TOOLS: [str; 9] = ["uvicorn", "gunicorn", "flask", "celery", "pytest", "streamlit", "alembic", "jupyter", "hypercorn"]
+
+/// Modules that Python 3.12 removed.
+const GONE_IN_12: [str; 5] = ["asynchat", "asyncore", "distutils", "imp", "smtpd"]
+
+/// Modules that Python 3.13 removed, leaving out the few that never existed on a Mac.
+const GONE_IN_13: [str; 17] = [
+    "aifc", "audioop", "cgi", "cgitb", "chunk", "crypt", "imghdr", "lib2to3", "mailcap", "nis", "nntplib", "pipes", "sndhdr", "sunau",
+    "telnetlib", "uu", "xdrlib",
+]
+
+/// Modules of Python's own that only some systems have. They can't be added with pip.
+const PYTHON_PARTS: [str; 9] = ["tkinter", "turtle", "curses", "readline", "sqlite3", "ssl", "msilib", "ossaudiodev", "spwd"]
+
+fn crash(what: str, fix: str) -> Option<Crash> { .Some(Crash { what: what.clone(), fix: fix.clone() }) }
+
+fn is_one_of(name: str, names: [str]) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// `line` without colour codes.
+fn without_colour(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let next = std.text.find_from(line, "\u{1b}[", at) ?? line.len()
+        out.push(line[at..next])
+        at = next + 2
+        while at < line.len() && !(line.byte(at) >= '@' && line.byte(at) <= '~') { at += 1 }
+        at += 1
+    }
+    out
+}
+
+fn lines_without_colour(output: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in output.lines() { lines.push(without_colour(raw)) }
+    lines
+}
+
+/// What follows `start` in `line`, if `line` begins with it.
+fn after_start(line: str, start: str) -> Option<str> {
+    if line.starts_with(start) { .Some(line[start.len()..line.len()].clone()) } else { .None }
+}
+
+/// What lies between the first `open` in `text` and the next `close`.
+fn between(text: str, open: str, close: str) -> Option<str> {
+    let start = (text.find(open) catch { std.NotFound {} => { return .None } }) + open.len()
+    let end = std.text.find_from(text, close, start) catch { std.NotFound {} => { return .None } }
+    .Some(text[start..end].clone())
+}
+
+/// Whether `name` is safe to put in a command that someone will paste.
+fn is_safe(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && b != '@' && b != '/' && b != '.' && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+fn read_number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => { return .None }, std.Overflow {} => { return .None } }
+    .Some(n)
+}
+
+/// Split `127.0.0.1:3000` or `:::3000` into the address and the port.
+fn read_address(text: str) -> Option<(str, u64)> {
+    let pair = std.text.rsplit_once(text, ":") catch { std.NotFound {} => { return .None } }
+    let .Some(port) = read_number(pair.after) else { return .None }
+    .Some((pair.before.clone(), port))
+}
+
+fn no_such_file(path: str) -> Option<Crash> {
+    crash("There is no file called $path", "Check the name, and that you are in the project's main folder")
+}
+
+fn file_not_there(path: str) -> Option<Crash> {
+    crash(
+        "The code uses a file or folder that isn't there: $path",
+        "Check the name, and that you started the project from its main folder. It may be one you have to create first",
+    )
+}
+
+fn not_allowed(path: str) -> Option<Crash> {
+    crash("The project isn't allowed to use $path", "Check who owns it, and whether your account may open or change it")
+}
+
+fn port_taken(port: u64) -> Option<Crash> {
+    crash("Port $port is already in use", "Close the program that has it: lsof -ti tcp:$port -sTCP:LISTEN | xargs kill")
+}
+
+/// How to get `name`, a program that isn't one of the project's packages.
+fn program_fix(name: str) -> str {
+    match name {
+        "python" | "pip" => "Use ${name}3 instead, which is its name on newer computers",
+        "pnpm" | "yarn" => "npm install -g $name",
+        "bun" => "Install Bun from https://bun.sh",
+        "node" => "Install Node from https://nodejs.org",
+        "npm" | "npx" => "Install Node from https://nodejs.org, which includes it",
+        _ => "Look up $name first to check it's the right program, then install it",
+    }
+}
+
+fn program_missing(name: str) -> Option<Crash> {
+    if !is_safe(name) { return .None }
+    crash("The project runs $name, which isn't installed", program_fix(name))
+}
+
+fn nothing_answers(address: str, port: u64) -> Option<Crash> {
+    let here = address.starts_with("127.") || address == "::1" || address == "localhost" || address == "0.0.0.0"
+    if !here {
+        return crash("Nothing is answering on port $port at $address", "Check that address in your settings, and that the program there is running")
+    }
+    if service_on(port) is .Some(name) {
+        return crash("Nothing is answering on port $port, where $name normally runs", "Start $name, then try again")
+    }
+    crash("Nothing is answering on port $port", "Start the program this project expects there, then try again")
+}
+
+/// The package that `name` belongs to: `lodash` for `lodash/fp`, `@scope/kit` for `@scope/kit/sub`.
+fn package_of(name: str) -> str {
+    let parts = name.split("/")
+    let first = parts.get_cloned(0) ?? ""
+    if first.starts_with("@") && parts.len() > 1 { "$first/${parts.get_cloned(1) ?? ""}" } else { first }
+}
+
+/// `name` is missing, and the project never says it needs it.
+fn not_listed(name: str) -> Option<Crash> {
+    crash(
+        "The code uses $name, which isn't installed and isn't in the project's package list under that name",
+        "If $name is part of the project, start from the main folder. If it's a package, look it up first to check it's the right one",
+    )
+}
+
+fn node_module_missing(name: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Option<Crash> {
+    if (try std.text.rsplit_once(name, "/node_modules/")) is .Ok(pair) {
+        let package = package_of(pair.after)
+        return crash(
+            "The package $package is there, but some of its files are missing",
+            "Delete the node_modules folder, then run: $manager install",
+        )
+    }
+    if name.starts_with(".") || name.starts_with("/") {
+        if lines.any({ l => l.trim() == "requireStack: []" }) { return no_such_file(name) }
+        return crash(
+            "The code loads a file that isn't there: $name",
+            "Check the file's name and folder. It may be one you have to create or build first",
+        )
+    }
+    if !is_safe(name) || name.starts_with("@/") { return .None }
+    let package = package_of(name)
+    if !listed.contains(package) { return not_listed(package) }
+    crash("The package $package isn't installed", "$manager install")
+}
+
+/// JSON readers notice a missing comma one line late, so this names the line before as well.
+fn broken_package_json(problem: str) -> Option<Crash> {
+    let what = "package.json has a mistake in it"
+    if problem.contains("Unexpected end of JSON input") {
+        return crash("package.json is empty or isn't finished", "Fix that file, or bring back an older copy of it")
+    }
+    if between(problem, "(line ", " column") is .Some(line) {
+        what = if line == "1" { "package.json has a mistake on line 1" } else { "package.json has a mistake on line $line, or at the end of the line before it" }
+    }
+    crash(what, "Fix the JSON there: look for a missing quote or comma, or an extra one")
+}
+
+/// Errors from Node and npm.
+fn node_line(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Option<Crash> {
+    for npm in ["npm error ", "npm ERR! "] {
+        if after_start(line, npm) is .Some(said) {
+            if said.starts_with("enoent Could not read package.json") {
+                return crash("There is no package.json in this folder", "Go to the project's main folder, then try again")
+            }
+            if after_start(said, "Missing script: ") is .Some(rest) {
+                let .Some(name) = between(rest, "\"", "\"") else { return .None }
+                return crash("This project has no script called $name", "Run npm run to see the ones it has")
+            }
+            if after_start(said, "JSON.parse Invalid package.json: ") is .Some(problem) { return broken_package_json(problem) }
+            return node_error(said, lines, manager, listed)
+        }
+    }
+    if after_start(line, "[cause]: ") is .Some(cause) { return node_error(cause, lines, manager, listed) }
+    node_error(line, lines, manager, listed)
+}
+
+fn node_error(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Option<Crash> {
+    for start in ["Error: Cannot find ", "Error [ERR_MODULE_NOT_FOUND]: Cannot find "] {
+        if after_start(line, start) is .Some(rest) {
+            if !rest.starts_with("module '") && !rest.starts_with("package '") { return .None }
+            let .Some(name) = between(rest, "'", "'") else { return .None }
+            return node_module_missing(name, lines, manager, listed)
+        }
+    }
+    if after_start(line, "Error: listen EADDRINUSE: address already in use ") is .Some(rest) {
+        let .Some(address) = read_address(rest) else { return .None }
+        return port_taken(address.1)
+    }
+    if after_start(line, "Error: listen EACCES: permission denied ") is .Some(rest) {
+        let .Some(address) = read_address(rest) else { return .None }
+        if address.1 > 1023 { return .None }
+        return crash("Port ${address.1} is reserved, so the project isn't allowed to use it", "Use a port above 1023, such as 8080")
+    }
+    if after_start(line, "Error: connect ECONNREFUSED ") is .Some(rest) {
+        let .Some(address) = read_address(rest) else { return .None }
+        return nothing_answers(address.0, address.1)
+    }
+    if after_start(line, "Error: ENOENT: no such file or directory, ") is .Some(rest) {
+        let .Some(path) = between(rest, "'", "'") else { return .None }
+        return file_not_there(path)
+    }
+    if after_start(line, "Error: EACCES: permission denied, ") is .Some(rest) {
+        let .Some(path) = between(rest, "'", "'") else { return .None }
+        return not_allowed(path)
+    }
+    if line.starts_with("Error: spawn ") && line.ends_with(" ENOENT") {
+        let .Some(name) = between(line, "Error: spawn ", " ENOENT") else { return .None }
+        return if name.contains("/") { no_such_file(name) } else { program_missing(name) }
+    }
+    if line.starts_with("SyntaxError: Cannot use import statement outside a module") {
+        return crash(
+            "The code uses import, but Node is reading it as the older module style",
+            "Add \"type\": \"module\" to package.json, or rename the file to end in .mjs",
+        )
+    }
+    if line.contains(" is not defined in ES module scope") {
+        let .Some(name) = between(line, "ReferenceError: ", " is not defined in ES module scope") else { return .None }
+        let fix = match name {
+            "require" => "Change require to import",
+            "module" | "exports" => "Change it to export",
+            "__dirname" => "Change it to import.meta.dirname",
+            "__filename" => "Change it to import.meta.filename",
+            _ => { return .None },
+        }
+        return crash(
+            "The code uses $name, but Node is reading it as the newer module style",
+            "$fix, or rename the file to end in .cjs",
+        )
+    }
+    if line.starts_with("Error: error:0308010C:digital envelope routines::unsupported") {
+        return crash(
+            "This project's build tools are too old for your version of Node",
+            "Update them, or start with: NODE_OPTIONS=--openssl-legacy-provider",
+        )
+    }
+    .None
+}
+
+/// The packages that a Python module can come from, when their names differ from the name in the code.
+fn pip_names(module: str) -> Vec<str> {
+    match module {
+        "cv2" => ["opencv-python", "opencv-python-headless", "opencv-contrib-python", "opencv-contrib-python-headless"],
+        "yaml" => ["PyYAML"],
+        "PIL" => ["Pillow"],
+        "sklearn" => ["scikit-learn"],
+        "skimage" => ["scikit-image"],
+        "bs4" => ["beautifulsoup4"],
+        "dotenv" => ["python-dotenv"],
+        "dateutil" => ["python-dateutil"],
+        "docx" => ["python-docx"],
+        "serial" => ["pyserial"],
+        "jwt" => ["PyJWT"],
+        "git" => ["GitPython"],
+        "fitz" => ["PyMuPDF"],
+        "Crypto" => ["pycryptodome"],
+        "MySQLdb" => ["mysqlclient"],
+        "psycopg2" => ["psycopg2-binary"],
+        "rest_framework" => ["djangorestframework"],
+        "corsheaders" => ["django-cors-headers"],
+        _ => [],
+    }
+}
+
+/// `name` as pip compares it: `Flask_Cors`, `flask-cors` and `flask.cors` are all one package.
+fn pip_key(name: str) -> str { name.lower().replace("_", "-").replace(".", "-") }
+
+/// The package in `listed` that gives the Python module `module`, as the project writes it.
+fn listed_python(module: str, listed: Vec<str>) -> Option<str> {
+    let keys: Vec<str> = [pip_key(module)]
+    for name in pip_names(module) { keys.push(pip_key(name)) }
+    for name in listed {
+        if keys.contains(pip_key(name)) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+fn python_module_missing(name: str, listed: Vec<str>) -> Option<Crash> {
+    if !is_safe(name) || name.contains(".") || name.starts_with("_") || is_one_of(name, PYTHON_PARTS) { return .None }
+    let gone_in_12 = is_one_of(name, GONE_IN_12)
+    if gone_in_12 || is_one_of(name, GONE_IN_13) {
+        let last = if gone_in_12 { "3.11" } else { "3.12" }
+        return crash("This project uses $name, which newer versions of Python no longer have", "Use Python $last or older for this project")
+    }
+    let .Some(package) = listed_python(name, listed) else { return not_listed(name) }
+    crash("The Python package $package isn't installed", "Install the project's packages: whynot shows the command")
+}
+
+/// A mistake in the code itself. Text the program was reading, and other people's packages, don't count.
+fn python_mistake(message: str, place: str) -> Option<Crash> {
+    let .Some(file) = between(place, "File \"", "\"") else { return .None }
+    if place.contains(", in ") || file.starts_with("<") || file.contains("/site-packages/") { return .None }
+    let pair = std.text.rsplit_once(place, ", line ") catch { std.NotFound {} => { return .None } }
+    let .Some(number) = read_number(pair.after) else { return .None }
+    crash("There is a mistake in the code, in $file on line $number: $message", "This one is in the code, not your setup. Fix that line")
+}
+
+fn python_import(rest: str) -> Option<Crash> {
+    let .Some(name) = between(rest, "'", "'") else { return .None }
+    let pair = rest.split_once(" from ") catch { std.NotFound {} => { return .None } }
+    let .Some(module) = between(pair.after, "'", "'") else { return .None }
+    let fix = if rest.contains("/site-packages/") {
+        "You may have the wrong version of $module. Check which one the project asks for"
+    } else {
+        "Check the spelling, and that the two files don't import each other"
+    }
+    crash("The code imports $name from $module, but it isn't there", fix)
+}
+
+/// Errors from Python. `place` is the `File "...", line ...` that Python printed just above, or empty.
+fn python_line(line: str, place: str, listed: Vec<str>) -> Option<Crash> {
+    let import_or_use = line.starts_with("ImportError: ") || line.starts_with("AttributeError: ")
+    if import_or_use && line.contains(" since it has the same name as the standard library module named '") {
+        let .Some(file) = between(line, "(consider renaming '", "'") else { return .None }
+        let .Some(name) = between(line, "standard library module named '", "'") else { return .None }
+        return crash("The file $file has the same name as Python's own $name, so Python loads the wrong one", "Rename that file")
+    }
+    if after_start(line, "ModuleNotFoundError: No module named '") is .Some(rest) {
+        let end = rest.find("'") ?? 0
+        if end + 1 != rest.len() { return .None }
+        return python_module_missing(rest[0..end], listed)
+    }
+    if (try line.split_once(": No module named ")) is .Ok(pair) {
+        let program = std.path.file_name(pair.before) ?? ""
+        if pair.before.starts_with("/") && (program.starts_with("python") || program.starts_with("Python")) {
+            return python_module_missing(pair.after, listed)
+        }
+    }
+    if after_start(line, "ImportError: cannot import name ") is .Some(rest) { return python_import(rest) }
+    for kind in ["SyntaxError: ", "IndentationError: ", "TabError: "] {
+        if after_start(line, kind) is .Some(message) { return python_mistake(message, place) }
+    }
+    if after_start(line, "KeyError: '") is .Some(rest) {
+        let in_os = place.starts_with("File \"<frozen os>\"") || place.contains("/os.py\"")
+        if !in_os || !place.ends_with("in __getitem__") || !rest.ends_with("'") { return .None }
+        let name = rest[0..rest.len() - 1].clone()
+        return crash("The setting $name is missing", "Add $name to your .env file, or set it in the terminal")
+    }
+    let runs_program = place.ends_with("in _execute_child")
+    if after_start(line, "FileNotFoundError: [Errno 2] No such file or directory: ") is .Some(rest) {
+        let .Some(path) = between(rest, "'", "'") else { return .None }
+        return if runs_program && !path.contains("/") { program_missing(path) } else { file_not_there(path) }
+    }
+    if after_start(line, "PermissionError: [Errno 13] Permission denied: ") is .Some(rest) {
+        let .Some(path) = between(rest, "'", "'") else { return .None }
+        return if runs_program { .None } else { not_allowed(path) }
+    }
+    if line.contains(": can't open file '") && line.ends_with("[Errno 2] No such file or directory") {
+        let .Some(path) = between(line, "can't open file '", "'") else { return .None }
+        return no_such_file(path)
+    }
+    python_network(line)
+}
+
+fn python_network(line: str) -> Option<Crash> {
+    if line == "OSError: [Errno 48] Address already in use" || line == "OSError: [Errno 98] Address already in use" {
+        return crash(
+            "The port this project wants is already in use",
+            "Close the other program that has it, or start this one on another port",
+        )
+    }
+    if line.ends_with("address already in use") {
+        let .Some(address) = between(line, "error while attempting to bind on address (", ")") else { return .None }
+        let pair = std.text.rsplit_once(address, ", ") catch { std.NotFound {} => { return .None } }
+        let .Some(port) = read_number(pair.after) else { return .None }
+        return port_taken(port)
+    }
+    if line.starts_with("ConnectionRefusedError: ") {
+        return crash("The project tried to reach a program that isn't running", "Start what it needs, such as its database, then try again")
+    }
+    if (try line.split_once("OperationalError: connection to server at \"")) is .Ok(pair) {
+        if pair.before.contains(" ") || !pair.after.ends_with(" failed: Connection refused") { return .None }
+        let address = pair.after.split_once("\"") catch { std.NotFound {} => { return .None } }
+        let .Some(digits) = between(address.after, ", port ", " failed") else { return .None }
+        let .Some(port) = read_number(digits) else { return .None }
+        return nothing_answers(address.before, port)
+    }
+    .None
+}
+
+fn command_missing(name: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+    if name.contains("/") { return no_such_file(name) }
+    if !is_safe(name) { return .None }
+    let what = "The command $name isn't installed"
+    if is_one_of(name, NODE_TOOLS) { return crash(what, "$manager install   (it normally comes with the project's packages)") }
+    if is_one_of(name, PYTHON_TOOLS) {
+        let fix = if listed_python(name, listed).is_some() {
+            "Install the project's packages: whynot shows the command"
+        } else {
+            "It isn't in the project's package list. Look it up first to check it's the right one"
+        }
+        return crash(what, fix)
+    }
+    crash(what, program_fix(name))
+}
+
+fn script_blocked(path: str) -> Option<Crash> {
+    if !is_safe(path) { return .None }
+    crash("The terminal isn't allowed to use $path", "If it's a script, allow it to run: chmod +x $path")
+}
+
+fn is_shell(name: str) -> bool {
+    let base = std.path.file_name(name) ?? ""
+    base.ends_with(".sh") || is_one_of(base, ["sh", "bash", "zsh", "dash", "ash", "-sh", "-bash", "-zsh"])
+}
+
+/// Errors from the terminal, such as `sh: vite: command not found`, `sh: 1: vite: not found` and `zsh:1: command not found: vite`.
+fn shell_line(line: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+    let parts = line.split(": ")
+    let count = parts.len()
+    if count < 3 || count > 4 { return .None }
+    let program = parts[0].clone()
+    let name = parts[count - 2].clone()
+    let problem = parts[count - 1].clone()
+    if count == 3 {
+        let zsh = program.split_once(":") catch { std.NotFound {} => std.text.Pair { before: program.clone(), after: "0" } }
+        if is_shell(zsh.before) && read_number(zsh.after).is_some() {
+            match name {
+                "command not found" => { return command_missing(problem, manager, listed) },
+                "no such file or directory" => { return no_such_file(problem) },
+                "permission denied" => { return script_blocked(problem) },
+                _ => {},
+            }
+        }
+        if (program == "env" || program == "/usr/bin/env") && problem == "No such file or directory" { return command_missing(name, manager, listed) }
+    } else {
+        let place = parts[1].clone()
+        let number = after_start(place, "line ") ?? place
+        if read_number(number).is_none() { return .None }
+    }
+    if !is_shell(program) { return .None }
+    match problem {
+        "command not found" | "not found" => command_missing(name, manager, listed),
+        "No such file or directory" => no_such_file(name),
+        "Permission denied" => script_blocked(name),
+        _ => .None,
+    }
+}
+
+/// Explain the error in `output`, or `.None` if it isn't one we know. `manager` installs the project's Node packages, and
+/// `listed` holds every package name that the project itself asks for.
+///
+/// The first error that we know wins, because later ones are usually caused by it.
+pub fn explain(output: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+    let lines = lines_without_colour(output)
+    let place = ""
+    for whole in lines {
+        let line = whole.trim()
+        if node_line(line, lines, manager, listed) is .Some(found) { return .Some(found) }
+        if python_line(line, place, listed) is .Some(found) { return .Some(found) }
+        if shell_line(line, manager, listed) is .Some(found) { return .Some(found) }
+        if line.starts_with("File \"") {
+            place = line.clone()
+        } else if !whole.starts_with(" ") && !whole.starts_with("\t") {
+            place = ""
+        }
+    }
+    .None
+}
+
+/// Whether `line` starts with the name of an error, as in `TypeError: ...` or `Error [CODE]: ...`.
+fn names_an_error(line: str) -> bool {
+    let end = std.num.min(line.find(":") ?? 0, line.find(" [") ?? line.len())
+    let name = line[0..end].clone()
+    !name.contains(" ") && (name.ends_with("Error") || name.ends_with("Exception"))
+}
+
+/// Whether `line` is part of the report around an error, not a message.
+fn is_filler(line: str) -> bool {
+    if line.is_empty() || line == "}" || line == "^" || line == "npm error" { return true }
+    for start in [
+        "> ", "at ", "Node.js v", "(Use `node ", "npm error code ", "npm error syscall ", "npm error path ", "npm error errno ",
+        "npm error A complete log ",
+    ] {
+        if line.starts_with(start) { return true }
+    }
+    false
+}
+
+/// The line of `output` most likely to say what went wrong.
+pub fn error_line(output: str) -> Option<str> {
+    let last: Option<str> = .None
+    for whole in lines_without_colour(output) {
+        let line = whole.trim()
+        if is_filler(line) { continue }
+        if names_an_error(line) || line.starts_with("npm error ") { return .Some(line.clone()) }
+        last = .Some(line.clone())
+    }
+    last
+}

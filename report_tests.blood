@@ -1,0 +1,82 @@
+namespace whynot
+
+test "lines up the fixes, problems first" {
+    let found: Vec<Finding> = [good("Packages are installed"), broken("Needs Node 22", "nvm install 22"), broken("No .env", "cp a b")]
+    assert render(found, 80, false) == "✗ Needs Node 22  → nvm install 22\n✗ No .env        → cp a b\n✓ Packages are installed\n\n2 problems to fix.\n"
+}
+test "puts fixes underneath when they don't fit" {
+    let found: Vec<Finding> = [broken("Needs Node 22", "nvm install 22")]
+    assert render(found, 30, false) == "✗ Needs Node 22\n    → nvm install 22\n\n1 problem to fix.\n"
+}
+test "things to check come after problems" {
+    let found: Vec<Finding> = [unsure("Port 3000 is taken", "close it"), broken("No .env", "cp a b")]
+    assert render(found, 80, false) == "✗ No .env             → cp a b\n! Port 3000 is taken  → close it\n\n1 problem to fix, 1 thing to check.\n"
+}
+test "only things to check" {
+    assert render([unsure("Port 3000 is taken", "close it")], 80, false) == "! Port 3000 is taken  → close it\n\nNothing is broken, but there is 1 thing to check.\n"
+}
+test "all good suggests running it" {
+    assert render([good("Packages are installed")], 80, false) == "✓ Packages are installed\n\nNo problems found. If it still won't start, use: whynot run\n"
+}
+test "nothing found reads the same as all good" {
+    assert render([], 80, false) == "No problems found. If it still won't start, use: whynot run\n"
+}
+test "colours the marks" {
+    assert render([good("Fine")], 80, true).starts_with("\u{1b}[32m✓\u{1b}[0m Fine\n")
+}
+test "drops control characters that came from the project's files" {
+    assert render([good("a\u{1b}[31mb\nc")], 80, false).starts_with("✓ a[31mbc\n")
+}
+test "only a broken finding is a problem" {
+    assert has_problem([good("a"), broken("b", "c")])
+    assert !has_problem([good("a"), unsure("b", "c")])
+}
+
+fn crash_of(what: str, fix: str) -> Option<Crash> { .Some(Crash { what: what.clone(), fix: fix.clone() }) }
+
+test "a setup problem comes before an error it doesn't know" {
+    let found: Vec<Finding> = [good("Fine"), broken("Needs Node 18", "nvm install 18")]
+    assert render_failure(.Some(found), .None, .Some("TypeError: x"), "the project", false) == "It failed. This setup problem may be why:\n✗ Needs Node 18\n    → nvm install 18\n\nThe error it stopped with:\n  TypeError: x\n"
+}
+test "a setup problem comes before a crash it knows" {
+    let found: Vec<Finding> = [broken("Needs Node 18", "nvm install 18"), broken("No .env", "cp a b")]
+    assert render_failure(.Some(found), crash_of("Port 3000 is in use", "close it"), .Some("Error: x"), "the project", false) == "It failed. These setup problems may be why:\n✗ Needs Node 18\n    → nvm install 18\n✗ No .env\n    → cp a b\n\nThe error it stopped with:\n  Port 3000 is in use\n    → close it\n"
+}
+test "the same fix is shown once for two problems" {
+    let found: Vec<Finding> = [broken("Needs Node 18 (from .nvmrc)", "nvm install 18"), broken("No .env", "cp a b"), broken("Needs Node 18.x (from package.json)", "nvm install 18")]
+    assert render_failure(.Some(found), .None, .None, "the project", false) == "It failed. These setup problems may be why:\n✗ Needs Node 18 (from .nvmrc)\n✗ Needs Node 18.x (from package.json)\n    → nvm install 18\n✗ No .env\n    → cp a b\n"
+}
+test "a crash doesn't repeat the fix of a setup problem" {
+    let found: Vec<Finding> = [broken("The packages aren't installed yet", "npm install")]
+    let crash = crash_of("The package express isn't installed", "npm install   (if that doesn't help: npm install express)")
+    assert render_failure(.Some(found), crash, .None, "the project", false).ends_with("    → npm install\n\nThe error it stopped with:\n  The package express isn't installed\n")
+}
+test "knows fixes that do the same thing in other words" {
+    assert same_fix(".venv/bin/pip install -r requirements.txt", "pip install flask   (inside the project's virtual environment)")
+    assert same_fix(".venv/bin/pip install -r requirements.txt", "Install the project's packages: whynot shows the command")
+    assert same_fix("uv sync", "pip install flask   (inside the project's virtual environment)")
+    assert same_fix("cp .env.example .env   (then fill in your own values)", "Add KEY to your .env file, or set it in the terminal")
+    assert same_fix("pnpm install", "pnpm install   (it normally comes with the project's packages)")
+}
+test "keeps fixes that do different things apart" {
+    assert !same_fix("nvm install 22", "npm install   (if that doesn't help: npm install express)")
+    assert !same_fix("npm install -g pnpm", "npm install")
+    assert !same_fix("npm install", "pip install flask   (inside the project's virtual environment)")
+    assert !same_fix("pyenv install 3.12", "pip install flask")
+    assert !same_fix("python3 -m venv .venv", "Add KEY to your .env file")
+}
+test "a crash it knows with nothing wrong in the setup" {
+    assert render_failure(.Some([good("Fine")]), crash_of("Port 3000 is in use", "close it"), .None, "the project", false) == "Port 3000 is in use\n    → close it\n"
+}
+test "an error it doesn't know with nothing wrong in the setup" {
+    assert render_failure(.Some([good("Fine")]), .None, .Some("TypeError: x"), "the Node half", false) == "It failed, and I don't recognise this error:\n  TypeError: x\nI found nothing wrong with the setup of the Node half.\n"
+}
+test "points to the checks when there is something to look at" {
+    assert render_failure(.Some([unsure("Port 3000 is taken", "close it")]), .None, .Some("TypeError: x"), "the project", false) == "It failed, and I don't recognise this error:\n  TypeError: x\nThere is something to check in the setup. To see it, use: whynot\n"
+}
+test "says nothing about the setup of a folder it can't check" {
+    assert render_failure(.None, .None, .Some("TypeError: x"), "the project", false) == "It failed, and I don't recognise this error:\n  TypeError: x\n"
+}
+test "a failure without an error it can find" {
+    assert render_failure(.None, .None, .None, "the project", false) == "It failed, but I couldn't pick out the error. Look at the last lines it printed.\n"
+}

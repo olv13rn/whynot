@@ -1,0 +1,81 @@
+/// The checks that every kind of project shares.
+namespace whynot
+
+/// The text of `path` without any byte-order mark, or `.None` if there is no such file.
+pub fn read_if_there(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.Malformed { .. } => { return .None },
+        std.sys.IoError { kind, .. } if kind == .IsDir => { return .None },
+        _ => ?,
+    }
+    .Some(std.text.strip_prefix(text, "\u{feff}") ?? text)
+}
+
+/// Compare `.env` in `dir` with the project's example file.
+pub fn check_settings(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    for example in [".env.example", ".env.sample", ".env.template"] {
+        let .Some(wanted) = read_if_there("$dir/$example")? else { continue }
+        let set: Vec<str> = []
+        let found_file = false
+        for file in [".env", ".env.local", ".env.development", ".env.development.local"] {
+            if read_if_there("$dir/$file")? is .Some(text) {
+                found_file = true
+                for name in setting_names(text) { set.push(name.clone()) }
+            }
+        }
+        let missing: Vec<str> = []
+        for name in missing_from(setting_names(wanted), set) {
+            if !Machine.has_setting(name) { missing.push(name.clone()) }
+        }
+        if missing.is_empty() { return [Finding { level: .Good, what: "All the settings in $example are set" }] }
+        let optional = missing_from(missing, blank_names(wanted)).is_empty()
+        if !found_file {
+            return [Finding {
+                level: if optional { .Unsure } else { .Broken },
+                what: "There is no .env file, and the project comes with $example",
+                fix: .Some("cp $example .env   (then fill in your own values)"),
+            }]
+        }
+        let one = missing.len() == 1
+        let them = if one { "it" } else { "them" }
+        let what = "${count_of(missing.len(), "setting")} ${if one { "is" } else { "are" }} missing from .env: ${std.text.join(missing, ", ")}"
+        if optional {
+            return [Finding {
+                level: .Unsure,
+                what: "$what (blank in $example, so ${if one { "it" } else { "they" }} may be optional)",
+                fix: .Some("Add $them to .env if the project needs $them"),
+            }]
+        }
+        return [Finding {
+            level: .Broken,
+            what,
+            fix: .Some("Add $them to .env. See $example for what ${if one { "it looks" } else { "they look" }} like"),
+        }]
+    }
+    []
+}
+
+/// Say so if another program has `port`.
+pub fn check_port(port: u64) -> Vec<Finding> needs { Machine } {
+    let .Some(program) = Machine.port_user(port) else { return [] }
+    if program == "ControlCenter" {
+        return [Finding {
+            level: .Unsure,
+            what: "Port $port is already used by AirPlay on your Mac",
+            fix: .Some("Turn off AirPlay Receiver in System Settings > General > AirDrop & Handoff, or use another port"),
+        }]
+    }
+    if program.starts_with("com.docke") || program.starts_with("docker") || program == "OrbStack" {
+        return [Finding {
+            level: .Unsure,
+            what: "Port $port is already used by a Docker container",
+            fix: .Some("Find it with docker ps, then stop it: docker stop NAME"),
+        }]
+    }
+    [Finding {
+        level: .Unsure,
+        what: "Port $port is already used by $program",
+        fix: .Some("If that isn't this project already running, close it: lsof -ti tcp:$port -sTCP:LISTEN | xargs kill"),
+    }]
+}

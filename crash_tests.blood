@@ -1,0 +1,330 @@
+namespace whynot
+
+/// Whether `output` is explained this way in a project whose package list is `listed`.
+fn says_with(output: str, listed: Vec<str>, what: str, fix: str) -> bool {
+    explain(output, "npm", listed) == .Some(Crash { what: what.clone(), fix: fix.clone() })
+}
+
+fn says(output: str, what: str, fix: str) -> bool { says_with(output, [], what, fix) }
+
+/// Whether `name` is reported as missing from the project's package list, with no command to paste.
+fn warns_about(output: str, listed: Vec<str>, name: str) -> bool {
+    says_with(output, listed, "The code uses $name, which isn't installed and isn't in the project's package list under that name", "If $name is part of the project, start from the main folder. If it's a package, look it up first to check it's the right one")
+}
+
+test "explains a missing Node package" {
+    assert says_with("Error: Cannot find module 'express'\nRequire stack:\n- /p/server.js\n", ["cors", "express"], "The package express isn't installed", "npm install")
+}
+test "explains a missing part of a scoped package" {
+    assert says_with("Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@scope/kit' imported from /p/a.js\n", ["cors", "@scope/kit"], "The package @scope/kit isn't installed", "npm install")
+}
+test "names the package, not the file inside it" {
+    assert says_with("Error: Cannot find module 'lodash/fp'\n", ["cors", "lodash"], "The package lodash isn't installed", "npm install")
+}
+test "a missing file of the project isn't a package" {
+    assert says("Error: Cannot find module './config'\nRequire stack:\n- /p/server.js\n", "The code loads a file that isn't there: ./config", "Check the file's name and folder. It may be one you have to create or build first")
+}
+test "explains a busy port in Node" {
+    assert says("Error: listen EADDRINUSE: address already in use :::3000\n    at Server\n", "Port 3000 is already in use", "Close the program that has it: lsof -ti tcp:3000 -sTCP:LISTEN | xargs kill")
+}
+test "explains a busy port in Python" {
+    assert says("OSError: [Errno 48] Address already in use\n", "The port this project wants is already in use", "Close the other program that has it, or start this one on another port")
+}
+test "explains a missing Python package" {
+    assert says_with("Traceback (most recent call last):\nModuleNotFoundError: No module named 'flask'\n", ["requests", "flask"], "The Python package flask isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "knows Python packages whose install name is different" {
+    assert says_with("ModuleNotFoundError: No module named 'cv2'\n", ["opencv-python"], "The Python package opencv-python isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "explains a missing setting in Python" {
+    assert says("  File \"<frozen os>\", line 709, in __getitem__\nKeyError: 'DATABASE_URL'\n", "The setting DATABASE_URL is missing", "Add DATABASE_URL to your .env file, or set it in the terminal")
+}
+test "an ordinary KeyError isn't a missing setting" { assert explain("KeyError: 'name'\n", "npm", []) == .None }
+test "explains a command that isn't installed" {
+    assert says("sh: vite: command not found\n", "The command vite isn't installed", "npm install   (it normally comes with the project's packages)")
+}
+test "explains a missing command on Linux" {
+    assert says("sh: 1: vite: not found\n", "The command vite isn't installed", "npm install   (it normally comes with the project's packages)")
+}
+test "explains a script that doesn't exist" {
+    assert says("npm error Missing script: \"dev\"\n", "This project has no script called dev", "Run npm run to see the ones it has")
+}
+test "explains a database that isn't running" {
+    assert says("Error: connect ECONNREFUSED 127.0.0.1:5432\n", "Nothing is answering on port 5432, where PostgreSQL normally runs", "Start PostgreSQL, then try again")
+}
+test "explains an unknown service that isn't running" {
+    assert says("Error: connect ECONNREFUSED ::1:8123\n", "Nothing is answering on port 8123", "Start the program this project expects there, then try again")
+}
+test "explains import in an old-style file" {
+    assert says("SyntaxError: Cannot use import statement outside a module\n", "The code uses import, but Node is reading it as the older module style", "Add \"type\": \"module\" to package.json, or rename the file to end in .mjs")
+}
+test "explains the OpenSSL error from old build tools" {
+    assert says("Error: error:0308010C:digital envelope routines::unsupported\n", "This project's build tools are too old for your version of Node", "Update them, or start with: NODE_OPTIONS=--openssl-legacy-provider")
+}
+test "explains a mistake in Python code" {
+    assert says("  File \"/p/app.py\", line 7\n    x = {\n        ^\nSyntaxError: '{' was never closed\n", "There is a mistake in the code, in /p/app.py on line 7: '{' was never closed", "This one is in the code, not your setup. Fix that line")
+}
+test "says nothing about an error it doesn't know" { assert explain("all fine\n", "npm", []) == .None }
+
+test "picks the error line out of a stack trace" {
+    assert error_line("node:events:486\n      throw er;\n\nTypeError: x is not a function\n    at run (/p/a.js:3:1)\n") == .Some("TypeError: x is not a function")
+}
+test "falls back to the last line" { assert error_line("starting\nit broke\n\n") == .Some("it broke") }
+test "no output has no error line" { assert error_line("\n") == .None }
+
+// From here on the text is real output from Node 24.14.1, npm 11.11.0 and Python 3.14.2, with folders shortened to /p.
+
+fn quiet(output: str) -> bool { explain(output, "npm", []) == .None }
+
+test "explains a start file that isn't there in Node" {
+    assert says("Error: Cannot find module '/p/missing.js'\n    at Module._resolveFilename (node:internal/modules/cjs/loader:1456:15) {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js v24.14.1\n", "There is no file called /p/missing.js", "Check the name, and that you are in the project's main folder")
+}
+test "explains a start file that isn't there in Python" {
+    assert says("/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python: can't open file '/p/missing.py': [Errno 2] No such file or directory\n", "There is no file called /p/missing.py", "Check the name, and that you are in the project's main folder")
+}
+test "a missing imported file isn't a package" {
+    assert says("Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/p/gone.js' imported from /p/esm.mjs\n    at finalizeResolution (node:internal/modules/esm/resolve:275:11)\n", "The code loads a file that isn't there: /p/gone.js", "Check the file's name and folder. It may be one you have to create or build first")
+}
+test "explains a package with files missing" {
+    assert says("Error: Cannot find module '/p/node_modules/foo/dist/index.js'. Please verify that the package.json has a valid \"main\" entry\n", "The package foo is there, but some of its files are missing", "Delete the node_modules folder, then run: npm install")
+}
+test "explains a package with files missing when imported" {
+    assert says("Error: Cannot find package '/p/node_modules/@scope/kit/dist/index.js' imported from /p/c.mjs\n", "The package @scope/kit is there, but some of its files are missing", "Delete the node_modules folder, then run: npm install")
+}
+test "a shortcut path isn't a package" {
+    assert quiet("Error: Cannot find module '@/x'\nRequire stack:\n- /p/alias.js\n")
+}
+test "explains require in a new-style file" {
+    assert says("const x=require('fs')\n        ^\n\nReferenceError: require is not defined in ES module scope, you can use import instead\n    at file:///p/reqm.mjs:1:9\n", "The code uses require, but Node is reading it as the newer module style", "Change require to import, or rename the file to end in .cjs")
+}
+test "explains older-style exports in a new-style file" {
+    assert says("ReferenceError: module is not defined in ES module scope\nThis file is being treated as an ES module because it has a '.js' file extension and '/p/package.json' contains \"type\": \"module\".\n", "The code uses module, but Node is reading it as the newer module style", "Change it to export, or rename the file to end in .cjs")
+    assert says("ReferenceError: __dirname is not defined in ES module scope\n", "The code uses __dirname, but Node is reading it as the newer module style", "Change it to import.meta.dirname, or rename the file to end in .cjs")
+}
+test "explains a broken package.json" {
+    assert says("npm error code EJSONPARSE\nnpm error JSON.parse Invalid package.json: JSONParseError: Expected ',' or '}' after property value in JSON at position 81 (line 5 column 3) while parsing near \"...on\"\nnpm error JSON.parse Failed to parse JSON data.\n", "package.json has a mistake on line 5, or at the end of the line before it", "Fix the JSON there: look for a missing quote or comma, or an extra one")
+}
+test "explains an empty package.json" {
+    assert says("npm error code EJSONPARSE\nnpm error JSON.parse Invalid package.json: JSONParseError: Unexpected end of JSON input while parsing empty string\n", "package.json is empty or isn't finished", "Fix that file, or bring back an older copy of it")
+}
+test "explains a file Node can't find" {
+    assert says("node:fs:560\n  return binding.open(\n                 ^\n\nError: ENOENT: no such file or directory, open './config.json'\n    at Object.openSync (node:fs:560:18) {\n  errno: -2,\n  code: 'ENOENT',\n  syscall: 'open',\n  path: './config.json'\n}\n", "The code uses a file or folder that isn't there: ./config.json", "Check the name, and that you started the project from its main folder. It may be one you have to create first")
+}
+test "explains a file Python can't find" {
+    assert says("    open(\"/nope/config.yml\")\n    ~~~~^^^^^^^^^^^^^^^^^^^^\nFileNotFoundError: [Errno 2] No such file or directory: '/nope/config.yml'\n", "The code uses a file or folder that isn't there: /nope/config.yml", "Check the name, and that you started the project from its main folder. It may be one you have to create first")
+}
+test "explains a program Node can't start" {
+    assert says("Error: spawn no-such-tool ENOENT\n    at ChildProcess._handle.onexit (node:internal/child_process:286:19)\n", "The project runs no-such-tool, which isn't installed", "Look up no-such-tool first to check it's the right program, then install it")
+}
+test "explains a program Python can't start" {
+    assert says("  File \"/Library/Frameworks/Python.framework/Versions/3.14/lib/python3.14/subprocess.py\", line 1989, in _execute_child\n    raise child_exception_type(errno_num, err_msg, err_filename)\nFileNotFoundError: [Errno 2] No such file or directory: 'no-such-tool'\n", "The project runs no-such-tool, which isn't installed", "Look up no-such-tool first to check it's the right program, then install it")
+}
+test "explains npm outside a project" {
+    assert says("npm error code ENOENT\nnpm error syscall open\nnpm error path /p/package.json\nnpm error errno -2\nnpm error enoent Could not read package.json: Error: ENOENT: no such file or directory, open '/p/package.json'\n", "There is no package.json in this folder", "Go to the project's main folder, then try again")
+}
+test "explains a file Node may not open" {
+    assert says("Error: EACCES: permission denied, open '/etc/sudoers'\n    at Object.openSync (node:fs:560:18)\n", "The project isn't allowed to use /etc/sudoers", "Check who owns it, and whether your account may open or change it")
+}
+test "explains a folder npm may not change" {
+    assert says("npm error code EACCES\nnpm error syscall mkdir\nnpm error path /p/node_modules\nnpm error errno -13\nnpm error Error: EACCES: permission denied, mkdir '/p/node_modules'\n", "The project isn't allowed to use /p/node_modules", "Check who owns it, and whether your account may open or change it")
+}
+test "explains a file Python may not open" {
+    assert says("PermissionError: [Errno 13] Permission denied: '/etc/sudoers'\n", "The project isn't allowed to use /etc/sudoers", "Check who owns it, and whether your account may open or change it")
+}
+test "explains a reserved port" {
+    assert says("Error: listen EACCES: permission denied 127.0.0.1:80\n    at Server.setupListenHandle [as _listen2] (node:net:1926:21)\n", "Port 80 is reserved, so the project isn't allowed to use it", "Use a port above 1023, such as 8080")
+}
+test "names the port when Python says which one is busy" {
+    assert says("OSError: [Errno 48] error while attempting to bind on address ('127.0.0.1', 39881): [errno 48] address already in use\n", "Port 39881 is already in use", "Close the program that has it: lsof -ti tcp:39881 -sTCP:LISTEN | xargs kill")
+}
+test "explains a refused connection in Python" {
+    assert says("    sock.connect(sa)\n    ~~~~~~~~~~~~^^^^\nConnectionRefusedError: [Errno 61] Connection refused\n", "The project tried to reach a program that isn't running", "Start what it needs, such as its database, then try again")
+}
+test "finds a refused connection inside a failed fetch" {
+    assert says("[TypeError: fetch failed] {\n  [cause]: Error: connect ECONNREFUSED 127.0.0.1:39877\n      at TCPConnectWrap.afterConnect [as oncomplete] (node:net:1645:16) {\n", "Nothing is answering on port 39877", "Start the program this project expects there, then try again")
+}
+test "finds a refused connection when every address failed" {
+    assert says("AggregateError [ECONNREFUSED]: \n    at internalConnectMultiple (node:net:1142:49) {\n  code: 'ECONNREFUSED',\n  [errors]: [\n    Error: connect ECONNREFUSED ::1:39877\n        at createConnectionError (node:net:1686:14)\n", "Nothing is answering on port 39877", "Start the program this project expects there, then try again")
+}
+test "explains bad indentation in Python" {
+    assert says("  File \"/p/ind.py\", line 2\n    return 1\n    ^^^^^^\nIndentationError: expected an indented block after function definition on line 1\n", "There is a mistake in the code, in /p/ind.py on line 2: expected an indented block after function definition on line 1", "This one is in the code, not your setup. Fix that line")
+}
+test "explains mixed tabs and spaces in Python" {
+    assert says("  File \"/p/tab.py\", line 3\n    \ty = 2\n    ^\nTabError: inconsistent use of tabs and spaces in indentation\n", "There is a mistake in the code, in /p/tab.py on line 3: inconsistent use of tabs and spaces in indentation", "This one is in the code, not your setup. Fix that line")
+}
+test "a syntax error in text the program read isn't a mistake in the code" {
+    assert quiet("  File \"<unknown>\", line 1\n    {1:\n    ^\nSyntaxError: '{' was never closed\n")
+}
+test "explains a Python import that isn't there" {
+    assert says("    from os import nothing_here\nImportError: cannot import name 'nothing_here' from 'os' (/Library/Frameworks/Python.framework/Versions/3.14/lib/python3.14/os.py)\n", "The code imports nothing_here from os, but it isn't there", "Check the spelling, and that the two files don't import each other")
+}
+test "an import missing from an installed package may be the wrong version" {
+    assert says("ImportError: cannot import name 'x' from 'yaml' (/Library/Frameworks/Python.framework/Versions/3.14/lib/python3.14/site-packages/yaml/__init__.py)\n", "The code imports x from yaml, but it isn't there", "You may have the wrong version of yaml. Check which one the project asks for")
+}
+test "explains a file named after a library" {
+    assert says("ImportError: cannot import name 'randint' from 'random' (consider renaming '/p/random.py' since it has the same name as the standard library module named 'random' and prevents importing that standard library module)\n", "The file /p/random.py has the same name as Python's own random, so Python loads the wrong one", "Rename that file")
+}
+test "explains a file named after a library when it is used" {
+    assert says("AttributeError: module 'random' has no attribute 'randint' (consider renaming '/p/random.py' since it has the same name as the standard library module named 'random' and prevents importing that standard library module)\n", "The file /p/random.py has the same name as Python's own random, so Python loads the wrong one", "Rename that file")
+}
+test "explains a missing package started with python -m" {
+    assert says_with("/Library/Frameworks/Python.framework/Versions/3.14/bin/python3: No module named flask\n", ["flask"], "The Python package flask isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "explains a library that newer Pythons dropped" {
+    assert says("ModuleNotFoundError: No module named 'distutils'\n", "This project uses distutils, which newer versions of Python no longer have", "Use Python 3.11 or older for this project")
+}
+test "names the last Python that had a dropped library" {
+    assert says("ModuleNotFoundError: No module named 'asyncore'\n", "This project uses asyncore, which newer versions of Python no longer have", "Use Python 3.11 or older for this project")
+    assert says("ModuleNotFoundError: No module named 'cgi'\n", "This project uses cgi, which newer versions of Python no longer have", "Use Python 3.12 or older for this project")
+}
+test "a library only some systems ever had isn't explained" {
+    assert quiet("ModuleNotFoundError: No module named 'msilib'\n")
+    assert quiet("ModuleNotFoundError: No module named 'spwd'\n")
+}
+test "a package the project doesn't list isn't something to install" {
+    assert warns_about("Error: Cannot find module 'expresss'\nRequire stack:\n- /p/server.js\n", ["express"], "expresss")
+    assert warns_about("Error: Cannot find module 'src/x'\nRequire stack:\n- /p/alias.js\n", ["express"], "src")
+    assert warns_about("    import utils\nModuleNotFoundError: No module named 'utils'\n", ["flask"], "utils")
+    assert warns_about("ModuleNotFoundError: No module named 'cv2'\n", [], "cv2")
+}
+test "python package names match however they are written" {
+    assert says_with("ModuleNotFoundError: No module named 'flask_cors'\n", ["Flask-Cors"], "The Python package Flask-Cors isn't installed", "Install the project's packages: whynot shows the command")
+    assert says_with("ModuleNotFoundError: No module named 'ruamel_yaml'\n", ["ruamel.yaml"], "The Python package ruamel.yaml isn't installed", "Install the project's packages: whynot shows the command")
+    assert says_with("ModuleNotFoundError: No module named 'yaml'\n", ["pyyaml"], "The Python package pyyaml isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "a python module may come from more than one package" {
+    assert says_with("ModuleNotFoundError: No module named 'cv2'\n", ["opencv-python-headless"], "The Python package opencv-python-headless isn't installed", "Install the project's packages: whynot shows the command")
+    assert says_with("ModuleNotFoundError: No module named 'psycopg2'\n", ["psycopg2"], "The Python package psycopg2 isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "node package names must match exactly" {
+    assert warns_about("Error: Cannot find module 'lodash_es'\n", ["lodash-es"], "lodash_es")
+}
+test "nothing taken from a crash ends up in an install command" {
+    for text in [
+        "Error: Cannot find module 'strange-thing'", "Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'strange-thing' imported from /p/a.mjs",
+        "ModuleNotFoundError: No module named 'strange-thing'", "/bin/python3: No module named strange-thing", "sh: strange-thing: command not found",
+        "zsh:1: command not found: strange-thing", "Error: spawn strange-thing ENOENT", "env: strange-thing: No such file or directory",
+    ] {
+        let .Some(found) = explain(text, "npm", ["express"]) else { assert false; return }
+        assert !found.fix.contains("install strange-thing") && !found.fix.contains("Install strange-thing")
+    }
+}
+test "a missing part of a Python package isn't a missing package" {
+    assert quiet("ModuleNotFoundError: No module named 'json.foo'\n")
+    assert quiet("ModuleNotFoundError: No module named 'os.foo'; 'os' is not a package\n")
+    assert quiet("/bin/python3: No module named json.nope\n")
+    assert quiet("/bin/python3: No module named xml.__main__; 'xml' is a package and cannot be directly executed\n")
+}
+test "the first error in a chain is the cause" {
+    assert says_with("Traceback (most recent call last):\n  File \"/p/chain.py\", line 2, in <module>\n    import yamlzz\nModuleNotFoundError: No module named 'yamlzz'\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/p/chain.py\", line 4, in <module>\n    raise RuntimeError(\"could not load settings\")\nRuntimeError: could not load settings\n", ["yamlzz"], "The Python package yamlzz isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "reads an error through its colours" {
+    assert says("  File \u{1b}[35m\"<frozen os>\"\u{1b}[0m, line \u{1b}[35m709\u{1b}[0m, in \u{1b}[35m__getitem__\u{1b}[0m\n\u{1b}[1;35mKeyError\u{1b}[0m: \u{1b}[35m'DATABASE_URL'\u{1b}[0m\n", "The setting DATABASE_URL is missing", "Add DATABASE_URL to your .env file, or set it in the terminal")
+}
+test "a capital key missing from a dictionary isn't a setting" {
+    assert quiet("Traceback (most recent call last):\n  File \"/p/key.py\", line 1, in <module>\n    x = {\"a\":1}; x[\"NAME\"]\n                 ~^^^^^^^^\nKeyError: 'NAME'\n")
+}
+test "an earlier os line doesn't make a later KeyError a setting" {
+    assert quiet("  File \"<frozen os>\", line 709, in __getitem__\nOSError: gone\n  File \"/p/two.py\", line 6, in <module>\n    d[\"NAME\"]\nKeyError: 'NAME'\n")
+}
+test "explains a missing command in every shell" {
+    for line in ["zsh:1: command not found: vite", "dash: 1: vite: not found", "s.sh: line 1: vite: command not found", "s.sh:1: command not found: vite", "s.sh: 1: vite: not found", "env: vite: No such file or directory"] {
+        assert says(line, "The command vite isn't installed", "npm install   (it normally comes with the project's packages)")
+    }
+}
+test "a command that isn't a Node tool gets other advice" {
+    assert says("sh: no-such-tool: command not found\n", "The command no-such-tool isn't installed", "Look up no-such-tool first to check it's the right program, then install it")
+    assert says("sh: python: command not found\n", "The command python isn't installed", "Use python3 instead, which is its name on newer computers")
+    assert says_with("sh: uvicorn: command not found\n", ["Uvicorn"], "The command uvicorn isn't installed", "Install the project's packages: whynot shows the command")
+    assert says("sh: uvicorn: command not found\n", "The command uvicorn isn't installed", "It isn't in the project's package list. Look it up first to check it's the right one")
+}
+test "a missing package manager gets its own way to install it" {
+    assert says("/bin/sh: pnpm: command not found\n", "The command pnpm isn't installed", "npm install -g pnpm")
+    assert says("sh: yarn: command not found\n", "The command yarn isn't installed", "npm install -g yarn")
+    assert says("sh: bun: command not found\n", "The command bun isn't installed", "Install Bun from https://bun.sh")
+    assert says("sh: npm: command not found\n", "The command npm isn't installed", "Install Node from https://nodejs.org, which includes it")
+    assert says("Error: spawn pnpm ENOENT\n", "The project runs pnpm, which isn't installed", "npm install -g pnpm")
+}
+test "a missing script file isn't a missing command" {
+    for line in ["sh: ./gone.sh: No such file or directory", "zsh:1: no such file or directory: ./gone.sh", "dash: 1: ./gone.sh: not found"] {
+        assert says(line, "There is no file called ./gone.sh", "Check the name, and that you are in the project's main folder")
+    }
+}
+test "explains a script that may not run" {
+    for line in ["sh: ./run.sh: Permission denied", "zsh:1: permission denied: ./run.sh", "dash: 1: ./run.sh: Permission denied"] {
+        assert says(line, "The terminal isn't allowed to use ./run.sh", "If it's a script, allow it to run: chmod +x ./run.sh")
+    }
+}
+
+// Typed from memory of these programs, not captured here.
+
+test "names the port of a busy uvicorn server" {
+    assert says("ERROR:    [Errno 48] error while attempting to bind on address ('127.0.0.1', 8000): address already in use\n", "Port 8000 is already in use", "Close the program that has it: lsof -ti tcp:8000 -sTCP:LISTEN | xargs kill")
+}
+test "explains PostgreSQL not running from Python" {
+    assert says("psycopg2.OperationalError: connection to server at \"localhost\" (::1), port 5432 failed: Connection refused\n", "Nothing is answering on port 5432, where PostgreSQL normally runs", "Start PostgreSQL, then try again")
+}
+test "a refused connection to another computer isn't a program to start here" {
+    assert says("Error: connect ECONNREFUSED 10.0.0.5:5432\n", "Nothing is answering on port 5432 at 10.0.0.5", "Check that address in your settings, and that the program there is running")
+}
+
+// Ordinary output that only mentions errors.
+
+test "ordinary output that mentions errors isn't explained" {
+    for line in [
+        "GET /favicon.ico 404 not found",
+        "404: page: not found",
+        "error: 1: item: not found",
+        "warning: sh: 3 files not found",
+        "handled KeyError: 'DATABASE_URL', using the default",
+        "KeyError: 'DATABASE_URL'",
+        "If you see Error: Cannot find module 'express', run npm install",
+        "retrying after ECONNREFUSED 127.0.0.1:5432",
+        "Test: explains EADDRINUSE: address already in use :::3000 ... ok",
+        "import: cannot import name 'x' from 'y'",
+        "No module named 'flask' in the list",
+        "Permission denied: '/admin' for guest",
+        "user: ./run.sh: Permission denied by policy",
+        "SyntaxError: '{' was never closed",
+        "SyntaxError: Unexpected token 'o', \"oops\" is not valid JSON",
+        "ENOENT: no such file or directory",
+        "docs: command not found: see the guide",
+        "Missing script: \"dev\"",
+        "PermissionError: [Errno 13] Permission denied",
+        "ModuleNotFoundError: No module named '_ctypes'",
+    ] {
+        assert quiet(line)
+    }
+}
+test "a place printed earlier isn't where a later error is" {
+    assert quiet("  File \"/p/notes.py\", line 3\nchecked 12 files\nSyntaxError: 2 found\n")
+}
+test "a library's name in the middle of a line isn't explained" {
+    assert quiet("log: ImportError: cannot import name 'a' from 'random' (consider renaming '/p/random.py' since it has the same name as the standard library module named 'random' and prevents importing that standard library module)\n")
+}
+test "a name with odd characters never ends up in a command to paste" {
+    assert quiet("Error: Cannot find module 'x; rm -rf ~'\n")
+    assert quiet("ModuleNotFoundError: No module named 'x$$(id)'\n")
+    assert quiet("sh: ./a;b.sh: Permission denied\n")
+}
+
+test "picks the real error out of Node's report" {
+    assert error_line("node:fs:560\n  return binding.open(\n                 ^\n\nError: ENOENT: no such file or directory, open './config.json'\n    at Object.openSync (node:fs:560:18) {\n  errno: -2\n}\n\nNode.js v24.14.1\n") == .Some("Error: ENOENT: no such file or directory, open './config.json'")
+}
+test "picks out a thrown message that isn't an error" {
+    assert error_line("\n/p/str.js:1\nthrow \"boom\"\n^\nboom\n(Use `node --trace-uncaught ...` to show where the exception was thrown)\n\nNode.js v24.14.1\n") == .Some("boom")
+}
+test "picks out a Python error with its own name" {
+    assert error_line("Traceback (most recent call last):\n  File \"/p/boom.py\", line 2, in <module>\n    raise Boom(\"no luck\")\nBoom: no luck\n") == .Some("Boom: no luck")
+}
+test "takes colours out of the error line" {
+    assert error_line("\u{1b}[1;35mImportError\u{1b}[0m: \u{1b}[35mcannot import name 'x' from 'os'\u{1b}[0m\n") == .Some("ImportError: cannot import name 'x' from 'os'")
+}
+test "skips npm's codes and log file for its message" {
+    assert error_line("npm error code EACCES\nnpm error syscall mkdir\nnpm error path /p/node_modules\nnpm error errno -13\nnpm error Error: EACCES: permission denied, mkdir '/p/node_modules'\nnpm error A complete log of this run can be found in: /p/_logs/debug-0.log\n") == .Some("npm error Error: EACCES: permission denied, mkdir '/p/node_modules'")
+    assert error_line("npm error Missing script: \"nope\"\nnpm error\nnpm error To see a list of scripts, run:\nnpm error   npm run\n") == .Some("npm error Missing script: \"nope\"")
+}
+test "npm repeating the command isn't an error" { assert error_line("\n> x@1.0.0 bad\n> exit 3\n\n") == .None }
+test "a sentence starting with Error isn't the error line" {
+    assert error_line("Error handling is on\nValueError: bad date\n") == .Some("ValueError: bad date")
+}

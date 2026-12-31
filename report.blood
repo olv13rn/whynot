@@ -1,0 +1,145 @@
+/// Turning findings into text for the terminal.
+namespace whynot
+
+/// `text` without control characters. Names in it come from the project's files and could restyle the terminal.
+fn plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c >= 32 && (c < 127 || c > 159) { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn painted(text: str, code: str, colour: bool) -> str {
+    if colour { "\u{1b}[${code}m$text\u{1b}[0m" } else { text.clone() }
+}
+
+fn mark(level: Level, colour: bool) -> str {
+    match level {
+        .Broken => painted("✗", "31", colour),
+        .Unsure => painted("!", "33", colour),
+        .Good => painted("✓", "32", colour),
+    }
+}
+
+fn count_at(found: Vec<Finding>, level: Level) -> u64 { found.filter { f => f.level == level }.len() }
+
+fn summary(found: Vec<Finding>) -> str {
+    let broken = count_at(found, .Broken)
+    let unsure = count_at(found, .Unsure)
+    if broken == 0 && unsure == 0 { return "No problems found. If it still won't start, use: whynot run" }
+    if broken == 0 {
+        let verb = if unsure == 1 { "is" } else { "are" }
+        return "Nothing is broken, but there $verb ${count_of(unsure, "thing")} to check."
+    }
+    let problems = "${count_of(broken, "problem")} to fix"
+    if unsure == 0 { "$problems." } else { "$problems, ${count_of(unsure, "thing")} to check." }
+}
+
+/// The findings as lines of text, problems first, and a summary. `width` is how wide the terminal is.
+pub fn render(found: Vec<Finding>, width: u64, colour: bool) -> str {
+    let what_width: u64 = 0
+    let fix_width: u64 = 0
+    for f in found {
+        if f.fix is .Some(fix) {
+            what_width = std.num.max(what_width, std.text.str_width(plain(f.what)))
+            fix_width = std.num.max(fix_width, std.text.str_width(plain(fix)))
+        }
+    }
+    let beside = what_width + fix_width + 6 <= width
+    let out = ""
+    for level in [Level.Broken, Level.Unsure, Level.Good] {
+        for f in found {
+            if f.level != level { continue }
+            let what = plain(f.what)
+            out.push("${mark(level, colour)} $what")
+            if f.fix is .Some(fix) {
+                if beside {
+                    for _ in std.text.str_width(what)..what_width + 2 { out.push(" ") }
+                } else {
+                    out.push("\n    ")
+                }
+                out.push("→ ${plain(fix)}")
+            }
+            out.push("\n")
+        }
+    }
+    if !found.is_empty() { out.push("\n") }
+    out.push("${summary(found)}\n")
+    out
+}
+
+/// Whether any finding stops the project from running.
+pub fn has_problem(found: Vec<Finding>) -> bool { count_at(found, .Broken) > 0 }
+
+/// What a fix is about, so that two ways of saying it can be told to be the same.
+fn topic(fix: str) -> str {
+    let end = fix.find("   (") ?? fix.len()
+    let command = fix[0..end].clone()
+    if command.contains("install -g") { return command }
+    if command.contains(".env ") || command.ends_with(".env") || command.contains(".env.") { return "settings" }
+    for installer in ["pip install", "uv sync", "poetry install", "pipenv install", "Install the project's packages"] {
+        if command.contains(installer) { return "Python packages" }
+    }
+    for installer in ["npm install", "yarn install", "bun install"] {
+        if command.contains(installer) { return "Node packages" }
+    }
+    command
+}
+
+/// Whether two fixes do the same thing, even if they are worded differently.
+pub fn same_fix(a: str, b: str) -> bool { topic(a) == topic(b) }
+
+/// The problems in `broken`, with each fix once, under the first problems that need it.
+fn problem_lines(broken: Vec<Finding>, colour: bool) -> str {
+    let out = ""
+    let shown: Vec<str> = []
+    for f in broken {
+        let fix = f.fix.clone() ?? ""
+        if shown.contains(fix) { continue }
+        for other in broken {
+            if (other.fix.clone() ?? "") == fix { out.push("${mark(.Broken, colour)} ${plain(other.what)}\n") }
+        }
+        if !fix.is_empty() { out.push("    → ${plain(fix)}\n") }
+        shown.push(fix)
+    }
+    out
+}
+
+/// The problems in `found` that may stop the project, with a line above them, or `.None` if there are none.
+pub fn render_problems(found: Vec<Finding>, colour: bool) -> Option<str> {
+    let broken = found.filter { f => f.level == .Broken }
+    if broken.is_empty() { return .None }
+    let head = if broken.len() == 1 { "This setup problem may be why:" } else { "These setup problems may be why:" }
+    .Some("$head\n${problem_lines(broken, colour)}")
+}
+
+/// What to say after a program failed: what the checks `found` broken, then its error (`crash` if we know it, or
+/// else its error `line`). `part` names what was checked.
+pub fn render_failure(found: Option<Vec<Finding>>, crash: Option<Crash>, line: Option<str>, part: str, colour: bool) -> str {
+    let checked = found.is_some()
+    let all = found.clone() ?? []
+    if render_problems(all, colour) is .Some(problems) {
+        let out = "It failed. $problems"
+        if crash is .Some(c) {
+            out.push("\nThe error it stopped with:\n  ${plain(c.what)}\n")
+            let repeated = all.any { f => f.level == .Broken && same_fix(f.fix.clone() ?? "", c.fix) }
+            if !repeated { out.push("    → ${plain(c.fix)}\n") }
+        } else if line is .Some(text) {
+            out.push("\nThe error it stopped with:\n  ${plain(text)}\n")
+        }
+        return out
+    }
+    if crash is .Some(c) { return "${plain(c.what)}\n    → ${plain(c.fix)}\n" }
+    let out = if line is .Some(text) {
+        "It failed, and I don't recognise this error:\n  ${plain(text)}\n"
+    } else {
+        "It failed, but I couldn't pick out the error. Look at the last lines it printed.\n"
+    }
+    if count_at(all, .Unsure) > 0 {
+        out.push("There is something to check in the setup. To see it, use: whynot\n")
+    } else if checked {
+        out.push("I found nothing wrong with the setup of $part.\n")
+    }
+    out
+}
