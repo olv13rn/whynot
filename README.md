@@ -12,6 +12,21 @@ $ whynot
 1 problem to fix, 1 thing to check.
 ```
 
+## Install it
+
+On a Mac with macOS 15 or later (Apple silicon or Intel), paste these into Terminal:
+
+```
+curl -fLO https://github.com/olv13rn/whynot/releases/latest/download/whynot-macos.tar.gz
+tar xzf whynot-macos.tar.gz
+sudo mkdir -p /usr/local/bin
+sudo mv whynot-macos/whynot /usr/local/bin/
+```
+
+The last two ask for your Mac password, because they put `whynot` where every folder can use it. To remove it, use `sudo rm /usr/local/bin/whynot`.
+
+Use Terminal, not your browser, to download it. `whynot` isn't signed with an Apple developer account, so macOS blocks a copy that came from a browser. Each release lists a checksum, so you can check your download with `shasum -a 256 whynot-macos.tar.gz`.
+
 ## Use it
 
 | Command | What it does |
@@ -41,12 +56,12 @@ It exits with 0 if nothing is wrong, 1 if something is, and 2 if it couldn't loo
 
 ## Limits
 
-- Tested on a Mac only.
+- Tested on one Apple silicon Mac only. The Intel version was tested there too, but not on a real Intel Mac.
 - The advice for nvm, pnpm, yarn, bun, uv, Poetry and Pipenv hasn't been tried with the real tools.
 - `whynot run` explains errors a program writes to stderr, which is where nearly all of them go. It can't explain one written to stdout.
 - It doesn't follow `-r other.txt` lines in `requirements.txt`.
 
-## Build it
+## Build it yourself
 
 Written in [Blood](https://github.com/anomalyco/blood) 0.0.28.
 
