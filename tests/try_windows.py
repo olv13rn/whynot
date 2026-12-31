@@ -25,6 +25,12 @@ def case(run):
     return run
 
 
+def stop(program):
+    """End `program` and everything it started."""
+    if program.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(program.pid)], capture_output=True)
+
+
 class Project:
     """A small project in its own folder, and a record of what whynot said about it."""
 
@@ -39,10 +45,16 @@ class Project:
             (self.dir / name).write_text(text, encoding="utf-8")
 
     def command(self, command, env=None, cwd=None, seconds=120):
-        done = subprocess.run(command, cwd=cwd or self.dir, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds)
-        text = (done.stdout + done.stderr).decode("utf-8", "replace").replace("\r\n", "\n")
-        self.log.append(f"$ {' '.join(command)}\n{text}[exit {done.returncode}]")
-        return done.returncode, text
+        run = subprocess.Popen(command, cwd=cwd or self.dir, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, errors = run.communicate(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            stop(run)
+            out, errors = run.communicate(timeout=20)
+            self.fault(f"it was still running after {seconds} s: {' '.join(command)}")
+        text = (out + errors).decode("utf-8", "replace").replace("\r\n", "\n")
+        self.log.append(f"$ {' '.join(command)}\n{text}[exit {run.returncode}]")
+        return run.returncode, text
 
     def whynot(self, *args, code, env=None, cwd=None):
         got, text = self.command([WHYNOT, *args], env, cwd)
@@ -75,14 +87,18 @@ class Project:
 
     def hold(self, port):
         """Keep `port` busy with a Python web server."""
-        server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={**os.environ, "PYTHONUNBUFFERED": "1"})
-        self.started.append(server)
-        server.stdout.readline()
-        return server
+        return self.start([sys.executable, "-u", "-m", "http.server", str(port), "--bind", "127.0.0.1"])
+
+    def start(self, command):
+        """Start a program that keeps running, and wait for its first line."""
+        program = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.started.append(program)
+        self.log.append(f"(started a program, which said: {program.stdout.readline().decode('utf-8', 'replace').strip()})")
+        return program
 
     def close(self):
-        for server in self.started:
-            server.kill()
+        for program in self.started:
+            stop(program)
 
 
 SERVER = "require('http').createServer((q, r) => r.end('hi')).listen(process.env.PORT, '127.0.0.1', () => console.log('listening'))\n"
@@ -166,17 +182,26 @@ def busy_port(p):
 
 
 @case
-def port_that_windows_keeps(p):
-    code, _ = p.command(["netsh", "interface", "ipv4", "add", "excludedportrange", "protocol=tcp", "startport=48320", "numberofports=1"])
-    if code != 0:
-        return p.log.append("(only an administrator can set a port aside, so this wasn't tried)")
-    try:
-        p.put(server_js=SERVER, server_py="import asyncio\nasyncio.run(asyncio.start_server(print, '127.0.0.1', 48320))\n", plain_py="import socket\nsocket.socket().bind(('127.0.0.1', 48320))\n")
-        p.crash(["node", "server.js"], "Windows won't let the project use port 48320", env={**os.environ, "PORT": "48320"})
-        p.crash(["python", "server.py"], "Windows won't let the project use port 48320")
-        p.crash(["python", "plain.py"], "Windows won't let the project use the port it wants")
-    finally:
-        p.command(["netsh", "interface", "ipv4", "delete", "excludedportrange", "protocol=tcp", "startport=48320", "numberofports=1"])
+def port_that_windows_has(p):
+    # Windows's own web server has this port, as it does with IIS.
+    web = "$l = New-Object Net.HttpListener; $l.Prefixes.Add('http://+:48320/'); $l.Start(); 'ready'; Start-Sleep 600"
+    p.start([*TERMINALS["PowerShell"], web])
+    p.put(package='{"scripts": {"start": "node --env-file=.env server.js"}}', env="PORT=48320\n", server_js=SERVER.replace("'127.0.0.1', ", ""))
+    p.expect(p.whynot(code=0), "! Port 48320 is already used by Windows itself", "→ Use another port")
+    p.expect(p.whynot("run", code=1), "ort 48320")
+
+
+@case
+def port_that_is_not_allowed(p):
+    # The first program won't share the port and the others ask to, which Windows answers with "not allowed".
+    p.put(
+        keep_py="import socket, time\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)\ns.bind(('127.0.0.1', 48321))\ns.listen()\nprint('ready', flush=True)\ntime.sleep(600)\n",
+        server_py="import asyncio\nasyncio.run(asyncio.start_server(print, '127.0.0.1', 48321, reuse_address=True))\n",
+        plain_py="import socket\ns = socket.socket()\ns.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\ns.bind(('127.0.0.1', 48321))\n",
+    )
+    p.start([sys.executable, str(p.dir / "keep.py")])
+    p.crash(["python", "server.py"], "Windows won't let the project use port 48321")
+    p.crash(["python", "plain.py"], "Windows won't let the project use the port it wants")
 
 
 @case
