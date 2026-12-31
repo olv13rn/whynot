@@ -2,6 +2,7 @@ Package {
     name: "whynot"
     version: "0.2.0"
     entry: "whynot.main"
-    ffi: Ffi {}
+    // Puts Microsoft's C runtime inside whynot.exe, because a home PC may not have its DLL.
+    ffi: Ffi { windows: Link { libs: ["libvcruntime"] } }
     deps: [Dep { name: "toml", source: .Blood }]
 }
