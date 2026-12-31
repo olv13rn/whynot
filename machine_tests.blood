@@ -146,10 +146,12 @@ test "lists a package whose record is damaged by its folder's name" {
         defer std.test.TempDir.close_quiet(move temp)
         put("$root/whynot_whole-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: whynot-whole\n")?
         std.sys.Fs.make_dir_all("$root/whynot_damaged-1.0.dist-info")?
+        std.sys.Fs.make_dir_all("$root/whynot_garbled-1.0.dist-info")?
+        std.sys.Fs.write("$root/whynot_garbled-1.0.dist-info/METADATA", utf16("Name: whynot-garbled\n"))?
         let python = if this_system() == .Windows { "python" } else { "python3" }
         let printed = answer_of(python, ["-I", "-c", "import sys\nsys.path.append(sys.argv[1])\n$LIST_PACKAGES", root.clone()], root, this_system()) ?? ""
         let names = printed.lines()
-        assert names.contains("whynot-whole") && names.contains("whynot_damaged")
+        assert names.contains("whynot-whole") && names.contains("whynot_damaged") && names.contains("whynot_garbled")
     }
 }
 
@@ -324,8 +326,8 @@ test "a Windows program that leaves something running in the background still en
 }
 @target(os: "windows")
 test "finds the programs that come with Windows" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, Machine.Live("C:/nowhere", .Windows) } {
-        assert (find_tool("cmd", "C:/nowhere", .Windows) ?? "").lower().ends_with("/system32/cmd.exe")
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, Machine.Live("C:/", .Windows) } {
+        assert (find_tool("cmd", "C:/", .Windows) ?? "").lower().ends_with("/system32/cmd.exe")
         assert Machine.port_user(135) == .Some(PortUser { program: "svchost", pid: (Machine.port_user(135) ?? PortUser { program: "", pid: 0 }).pid })
     }
 }

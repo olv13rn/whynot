@@ -147,7 +147,9 @@ places = list(sys.path)
 if sys.prefix == sys.base_prefix: places.append(site.getusersitepackages())
 for package in metadata.distributions(path=places):
     folder = getattr(package, '_path', None)
-    name = package.metadata.get('Name') or (folder and folder.name.split('-')[0])
+    try: name = package.metadata.get('Name')
+    except Exception: name = None
+    name = name or (folder and folder.name.split('-')[0])
     if name: print(name)
 "
 
