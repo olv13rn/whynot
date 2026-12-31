@@ -329,3 +329,15 @@ test "finds the programs that come with Windows" {
         assert Machine.port_user(135) == .Some(PortUser { program: "svchost", pid: (Machine.port_user(135) ?? PortUser { program: "", pid: 0 }).pid })
     }
 }
+@target(os: "windows")
+test "finds a program from the Microsoft Store" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        // Windows's own installer is one, where there is one at all.
+        let place = tidy_path("${std.sys.Env.var("LOCALAPPDATA") ?? ""}/Microsoft/WindowsApps", .Windows)
+        let files = std.sys.Fs.list(place) ?? []
+        if !files.any({ file => file.name == "winget.exe" }) { return }
+        let path = std.sys.which_for(.Windows, "$place/winget", .AllowScripts) ?? ""
+        assert tidy_path(path, .Windows).ends_with("/winget.exe")
+        assert answer_of(path, ["--version"], "C:/", .Windows).is_some()
+    }
+}

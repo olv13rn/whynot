@@ -7,3 +7,5 @@
 *.o
 *.obj
 /whynot
+/out/
+__pycache__/
