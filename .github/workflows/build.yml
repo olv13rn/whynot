@@ -1,0 +1,143 @@
+# Builds and tests whynot on a Mac and on Windows. On Windows it also tries it on real projects and in a real terminal.
+# Pushing a tag like v0.2.0 also releases both, if every test passed.
+name: Build and test
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.28
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          file=blood-$BLOOD_VERSION-macos-arm64.tar.gz
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$file"
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          cd "$RUNNER_TEMP"
+          printf '%s\n' \
+            "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  $file" \
+            "29e42b571c5a519500dd65a94a285d20ade25f9a953f78c935f139309b526251  install.sh" | tee sums.txt | shasum -a 256 -c
+          sh install.sh --archive "$file" --checksums sums.txt
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test the Blood code
+        run: |
+          blood check
+          blood test
+
+      - name: Build and pack
+        run: |
+          ./build.sh
+          out/whynot-macos/whynot --version
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: whynot-macos
+          path: out/whynot-macos.tar.gz
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        shell: pwsh
+        run: |
+          $script = "$env:RUNNER_TEMP\install.ps1"
+          Invoke-WebRequest "https://raw.githubusercontent.com/anomalyco/blood/v$env:BLOOD_VERSION/tools/install/install.ps1" -OutFile $script
+          if ((Get-FileHash $script).Hash -ne 'f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af') { throw 'The Blood installer changed' }
+          & $script -Version $env:BLOOD_VERSION -ExpectedSha256 096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b -InstallRoot "$env:RUNNER_TEMP\blood" -NoPathUpdate
+          "$env:RUNNER_TEMP\blood\bin" >> $env:GITHUB_PATH
+          'C:\Program Files\LLVM\bin' >> $env:GITHUB_PATH
+
+      - name: Build and pack
+        run: ./build.sh
+
+      - name: Check and test the Blood code
+        if: ${{ !cancelled() }}
+        run: |
+          blood check
+          blood test
+
+      - name: Check that it needs nothing that a home PC may lack
+        run: |
+          llvm-readobj --coff-imports out/whynot-windows/whynot.exe | sed -n 's/^ *Name: *//p' | sort -u | tee needs.txt
+          ! grep -iE 'vcruntime|msvcp|ucrtbased' needs.txt
+
+      - name: Try it on real projects
+        if: ${{ !cancelled() }}
+        run: python tests/try_windows.py out/whynot-windows/whynot.exe
+
+      - name: Try it in a real terminal
+        if: ${{ !cancelled() }}
+        run: |
+          python -m pip install -q --only-binary=:all: pywinpty==3.1.2
+          python tests/try_terminal.py out/whynot-windows/whynot.exe
+
+      # Windows starts out with scripts switched off, so this follows the README with them off.
+      - name: Install it the way the README says
+        if: ${{ !cancelled() }}
+        shell: cmd
+        run: |
+          cd out
+          powershell -NoProfile -ExecutionPolicy Restricted -Command "tar -xf whynot-windows.zip; Move-Item -Force whynot-windows\whynot.exe \"$env:LOCALAPPDATA\Microsoft\WindowsApps\""
+          cd ..
+          powershell -NoProfile -ExecutionPolicy Restricted -Command "whynot --version"
+          if errorlevel 1 exit /b 1
+          powershell -NoProfile -ExecutionPolicy Restricted -Command "npm.cmd --version; npm --version"
+          exit /b 0
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: whynot-windows
+          path: out/whynot-windows.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [mac, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          grep -q "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+          grep -q "const VERSION: str = \"${GITHUB_REF_NAME#v}\"" main.blood
+          { cat .github/release-notes.md; printf '\nSHA-256:\n\n```\n%s\n```\n' "$(sha256sum whynot-macos.tar.gz whynot-windows.zip)"; } > notes.md
+          gh release create "$GITHUB_REF_NAME" whynot-macos.tar.gz whynot-windows.zip --repo "$GITHUB_REPOSITORY" --title "whynot ${GITHUB_REF_NAME#v}" --notes-file notes.md
