@@ -65,3 +65,28 @@ test "a tool told to keep its port doesn't pick another" {
     assert !finds_free_port("nuxt dev --strictPort")
     assert !finds_free_port("vite --strictPort")
 }
+
+const NETSTAT: str = "\r
+Active Connections\r
+\r
+  Proto  Local Address          Foreign Address        State           PID\r
+  TCP    0.0.0.0:135            0.0.0.0:0              LISTENING       1184\r
+  TCP    0.0.0.0:13000          0.0.0.0:0              LISTENING       7\r
+  TCP    127.0.0.1:50000        127.0.0.1:3000         ESTABLISHED     99\r
+  TCP    127.0.0.1:3000         127.0.0.1:50000        ESTABLISHED     98\r
+  TCP    127.0.0.1:3000         0.0.0.0:0              ABHÖREN         4321\r
+  TCP    [::]:8080              [::]:0                 LISTENING       55\r
+  UDP    0.0.0.0:5353           *:*                                    77\r
+"
+test "finds who listens on a port in netstat, in any language" {
+    assert pid_in_netstat(NETSTAT, 3000) == .Some(4321)
+    assert pid_in_netstat(NETSTAT, 8080) == .Some(55)
+    assert pid_in_netstat(NETSTAT, 135) == .Some(1184)
+    assert pid_in_netstat(NETSTAT, 5353) == .None
+    assert pid_in_netstat(NETSTAT, 50000) == .None
+}
+test "names a program from tasklist" {
+    assert program_in_tasklist("\"node.exe\",\"4321\",\"Console\",\"1\",\"45,000 K\"\r\n") == .Some("node")
+    assert program_in_tasklist("\"System\",\"4\",\"Services\",\"0\",\"144 K\"\r\n") == .Some("System")
+    assert program_in_tasklist("INFO: No tasks are running which match the specified criteria.\r\n") == .None
+}

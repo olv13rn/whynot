@@ -1,0 +1,152 @@
+namespace whynot
+
+/// Whether `output` is explained this way on Windows, in a project whose package list is `listed`.
+fn windows_says_with(output: str, listed: Vec<str>, what: str, fix: str) -> bool {
+    let found = explain(output, "npm", listed, .Windows)
+    if found != .Some(Crash { what: what.clone(), fix: fix.clone() }) { dbg(found.clone()); return false }
+    true
+}
+
+fn windows_says(output: str, what: str, fix: str) -> bool { windows_says_with(output, [], what, fix) }
+
+fn unknown_command(name: str) -> str { "'$name' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n" }
+
+const IN_WSL: str = "Run the project in WSL, which is Linux inside Windows: https://learn.microsoft.com/windows/wsl/install"
+
+test "explains a command that cmd can't find" {
+    assert windows_says(unknown_command("vite"), "The command vite isn't installed", "npm install   (it normally comes with the project's packages)")
+    assert windows_says(unknown_command("pnpm"), "The command pnpm isn't installed", "npm install -g pnpm")
+}
+test "a setting put in front of a command doesn't work on Windows" {
+    assert windows_says(
+        unknown_command("NODE_ENV"),
+        "The script sets NODE_ENV in front of a command, which only works on a Mac or Linux",
+        "npm install -D cross-env   then put cross-env in front of NODE_ENV in that script",
+    )
+    let found = explain(unknown_command("PORT"), "pnpm", [], .Windows) ?? Crash { what: "", fix: "" }
+    assert found.fix == "pnpm add -D cross-env   then put cross-env in front of PORT in that script"
+}
+test "commands of a Mac or Linux terminal aren't on Windows" {
+    assert windows_says(unknown_command("rm"), "The project runs rm, a Mac and Linux command that Windows doesn't have", IN_WSL)
+    assert windows_says(unknown_command("export"), "The project runs export, a Mac and Linux command that Windows doesn't have", IN_WSL)
+    assert windows_says(unknown_command("."), "The project starts a script with ./ in front, which only works on a Mac or Linux", IN_WSL)
+}
+test "a file that cmd can't find is a file, not a command" {
+    assert windows_says(unknown_command(".venv\\Scripts\\python"), "There is no file called .venv/Scripts/python", "Check the name, and that you are in the project's main folder")
+}
+test "python3 goes by another name on Windows" {
+    assert windows_says(unknown_command("python3"), "The command python3 isn't installed", "Use python instead, which is its name on Windows")
+    assert windows_says(unknown_command("pip3"), "The command pip3 isn't installed", "Use pip instead, which is its name on Windows")
+    assert windows_says(unknown_command("python"), "The command python isn't installed", "Install Python from https://www.python.org/downloads")
+}
+test "explains the message Windows gives when there is no Python" {
+    assert windows_says(
+        "Python was not found; run without arguments to install from the Microsoft Store, or disable this shortcut from Settings > Apps > Advanced app settings > App execution aliases.\r\n",
+        "The project runs Python, which isn't installed under that name",
+        "If it runs python3, use python or py instead. If not, install Python from https://www.python.org/downloads",
+    )
+}
+test "explains a virtual environment whose Python was removed" {
+    assert windows_says("No Python at '\"C:\\Python311\\python.exe'\r\n", "The virtual environment is broken: its Python is gone", "Make it again: whynot shows the command")
+}
+test "says how to close a port's program on Windows" {
+    let fix = "Close the program that has it. To find its number: netstat -ano | findstr :3000   then   taskkill /F /PID NUMBER"
+    assert windows_says("Error: listen EADDRINUSE: address already in use :::3000\r\n    at Server\r\n", "Port 3000 is already in use", fix)
+    assert windows_says("ERROR:    [Errno 10048] error while attempting to bind on address ('127.0.0.1', 3000): only one usage of each socket address (protocol/network address/port) is normally permitted\r\n", "Port 3000 is already in use", fix)
+    assert windows_says("OSError: [Errno 10048] error while attempting to bind on address ('::', 3000, 0, 0): [winerror 10048] only one usage of each socket address (protocol/network address/port) is normally permitted\r\n", "Port 3000 is already in use", fix)
+}
+test "a busy port in Python that isn't named" {
+    assert windows_says("OSError: [WinError 10048] Only one usage of each socket address (protocol/network address/port) is normally permitted\r\n", "The port this project wants is already in use", "Close the other program that has it, or start this one on another port")
+}
+test "Windows can keep any port for itself" {
+    let fix = "Use another port. Windows may keep this one for itself, or another program may have it"
+    assert windows_says("Error: listen EACCES: permission denied 0.0.0.0:3000\r\n", "Windows won't let the project use port 3000", fix)
+    assert windows_says("ERROR:    [Errno 13] error while attempting to bind on address ('127.0.0.1', 8000): an attempt was made to access a socket in a way forbidden by its access permissions\r\n", "Windows won't let the project use port 8000", fix)
+    assert windows_says("PermissionError: [WinError 10013] An attempt was made to access a socket in a way forbidden by its access permissions\r\n", "Windows won't let the project use the port it wants", "Start the project on another port. Windows may keep this one for itself, or another program may have it")
+}
+test "npm is there, but Node can't start it directly on Windows" {
+    let fix = "In the code, add shell: true to the options of that spawn call"
+    assert windows_says("Error: spawn npm ENOENT\r\n", "The code starts npm in a way that only works on a Mac or Linux", fix)
+    assert windows_says("Error: spawn vite ENOENT\r\n", "The code starts vite in a way that only works on a Mac or Linux", fix)
+    assert windows_says("Error: spawn EINVAL\r\n", "Node won't start one of the project's programs. On Windows that is usually a .cmd file, such as npm", fix)
+    assert windows_says("Error: spawn ffmpeg ENOENT\r\n", "The project runs ffmpeg, which isn't installed", "Look up ffmpeg first to check it's the right program, then install it")
+}
+test "a file that another program has open can't be changed" {
+    let fix = "Close anything that may have it open, such as your editor or another copy of the project, then try again"
+    assert windows_says("npm error Error: EPERM: operation not permitted, unlink 'C:\\p\\node_modules\\a.node'\r\n", "Windows won't let the project change C:/p/node_modules/a.node", fix)
+    assert windows_says("Error: EBUSY: resource busy or locked, rename 'C:\\p\\a' -> 'C:\\p\\b'\r\n", "Windows won't let the project change C:/p/a", fix)
+    assert windows_says("PermissionError: [WinError 32] The process cannot access the file because it is being used by another process: 'C:\\\\p\\\\a.db'\r\n", "Windows won't let the project change C:/p/a.db", fix)
+}
+test "making links needs Developer Mode" {
+    assert windows_says("Error: EPERM: operation not permitted, symlink 'C:\\p\\a' -> 'C:\\p\\b'\r\n", "Windows won't let the project make a link to another file", "Turn on Developer Mode in the Windows settings, then try again")
+}
+test "import doesn't take a full Windows path" {
+    assert windows_says(
+        "Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]: Only URLs with a scheme in: file, data, and node are supported by the default ESM loader. On Windows, absolute paths must be valid file:// URLs. Received protocol 'c:'\r\n",
+        "The code imports a file by its full path, which doesn't work on Windows",
+        "In the code, change that path to pathToFileURL(path).href, which comes from node:url",
+    )
+}
+test "a missing file of the project has a Windows path" {
+    assert windows_says("Error: Cannot find module 'C:\\p\\server.js'\r\n  code: 'MODULE_NOT_FOUND',\r\n  requireStack: []\r\n", "There is no file called C:/p/server.js", "Check the name, and that you are in the project's main folder")
+    assert windows_says("Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'C:\\p\\lib\\a.js' imported from C:\\p\\app.js\r\n", "The code loads a file that isn't there: C:/p/lib/a.js", "Check the file's name and folder. It may be one you have to create or build first")
+    assert windows_says("Error: ENOENT: no such file or directory, open 'C:\\p\\data.csv'\r\n", "The code uses a file or folder that isn't there: C:/p/data.csv", "Check the name, and that you started the project from its main folder. It may be one you have to create first")
+}
+test "part of a package is missing on Windows" {
+    assert windows_says_with("Error: Cannot find module 'C:\\p\\node_modules\\express\\index.js'\r\n", ["express"], "The package express is there, but some of its files are missing", "Delete the node_modules folder, then run: npm install")
+}
+test "Python's files have Windows paths" {
+    let hint = "Check the name, and that you started the project from its main folder. It may be one you have to create first"
+    assert windows_says("FileNotFoundError: [Errno 2] No such file or directory: 'C:\\\\p\\\\data.csv'\r\n", "The code uses a file or folder that isn't there: C:/p/data.csv", hint)
+    assert windows_says("FileNotFoundError: [WinError 3] The system cannot find the path specified: 'photos\\\\old'\r\n", "The code uses a file or folder that isn't there: photos/old", hint)
+    assert windows_says("FileNotFoundError: [WinError 3] Le chemin d'accès spécifié est introuvable: 'photos'\r\n", "The code uses a file or folder that isn't there: photos", hint)
+    assert windows_says("C:\\Python312\\python.exe: can't open file 'C:\\\\p\\\\serve.py': [Errno 2] No such file or directory\r\n", "There is no file called C:/p/serve.py", "Check the name, and that you are in the project's main folder")
+}
+test "Windows doesn't name a program that Python can't find" {
+    assert windows_says(
+        "  File \"C:\\Python312\\Lib\\subprocess.py\", line 1538, in _execute_child\r\n    hp, ht, pid, tid = _winapi.CreateProcess(executable, args,\r\nFileNotFoundError: [WinError 2] The system cannot find the file specified\r\n",
+        "The code runs a program that isn't installed, and Windows doesn't say which one",
+        "Find the line in the code that starts it. A .cmd file such as npm needs its full name there: npm.cmd",
+    )
+}
+test "a mistake in the code is named by its Windows path" {
+    assert windows_says("  File \"C:\\p\\quiz\\score.py\", line 5\r\n    def f(\r\n         ^\r\nSyntaxError: '(' was never closed\r\n", "There is a mistake in the code, in C:/p/quiz/score.py on line 5: '(' was never closed", "This one is in the code, not your setup. Fix that line")
+    assert explain("  File \"C:\\p\\.venv\\Lib\\site-packages\\x\\a.py\", line 5\r\nSyntaxError: invalid syntax\r\n", "npm", [], .Windows) == .None
+}
+test "Python's message about a mistake keeps its backslashes" {
+    let found = explain("  File \"C:\\p\\a.py\", line 2\r\nSyntaxError: unexpected character after '\\n'\r\n", "npm", [], .Windows) ?? Crash { what: "", fix: "" }
+    assert found.what == "There is a mistake in the code, in C:/p/a.py on line 2: unexpected character after '\\n'"
+}
+test "a Windows path in Python code can start a special character" {
+    assert windows_says(
+        "  File \"C:\\p\\a.py\", line 3\r\n    open(\"C:\\Users\\me\")\r\n         ^^^^^\r\nSyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes in position 2-3: truncated \\UXXXXXXXX escape\r\n",
+        "Python misreads a Windows path in the code, in C:/p/a.py on line 3",
+        "Put an r in front of the quotes around that path, as in r\"C:\\Users\"",
+    )
+}
+test "a missing Python setting on Windows" {
+    assert windows_says("  File \"C:\\Python310\\lib\\os.py\", line 680, in __getitem__\r\nKeyError: 'API_KEY'\r\n", "The setting API_KEY is missing", "Add API_KEY to your .env file, or set it in the terminal")
+}
+test "a missing Python module that was started by name on Windows" {
+    assert windows_says_with("C:\\Python312\\python.exe: No module named flask\r\n", ["flask"], "The Python package flask isn't installed", "Install the project's packages: whynot shows the command")
+}
+test "a database that isn't running on Windows" {
+    assert windows_says("psycopg2.OperationalError: connection to server at \"localhost\" (::1), port 5432 failed: Connection refused (0x0000274D/10061)\r\n", "Nothing is answering on port 5432, where PostgreSQL normally runs", "Start PostgreSQL, then try again")
+}
+test "Python's older Windows text setting" {
+    let what = "Python is using an older Windows text setting, which lacks a character the project uses"
+    let fix = "Switch Python to UTF-8, then open a new terminal: setx PYTHONUTF8 1"
+    assert windows_says("UnicodeEncodeError: 'charmap' codec can't encode character '\\u2713' in position 0: character maps to <undefined>\r\n", what, fix)
+    assert windows_says("UnicodeDecodeError: 'charmap' codec can't decode byte 0x9d in position 40: character maps to <undefined>\r\n", what, fix)
+}
+test "a Mac never gets the Windows explanations" {
+    assert explain(unknown_command("rm"), "npm", [], .Mac) == .None
+    assert explain("Error: spawn EINVAL\n", "npm", [], .Mac) == .None
+}
+test "cmd's second line isn't the error" {
+    assert error_line("'a b' is not recognized as an internal or external command,\r\noperable program or batch file.\r\n") == .Some("'a b' is not recognized as an internal or external command,")
+}
+test "crashes on Windows name files from the project's folder" {
+    let crash = explain("  File \"C:\\p\\quiz\\score.py\", line 5\r\nSyntaxError: invalid syntax\r\n", "npm", [], .Windows) ?? Crash { what: "", fix: "" }
+    assert shorten(crash, "C:/p").what == "There is a mistake in the code, in quiz/score.py on line 5: invalid syntax"
+}

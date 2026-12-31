@@ -6,3 +6,35 @@ pub enum System { Mac, Windows }
 
 /// The system this copy of whynot was built for.
 pub fn this_system() -> System { if std.os.windows() { .Windows } else { .Mac } }
+
+/// `path` with `/` between its parts. Windows takes those as well as its own `\`. On a Mac, `\` can be part of a name.
+pub fn tidy_path(path: str, system: System) -> str {
+    if system == .Windows { path.replace("\\", "/") } else { path.clone() }
+}
+
+/// Whether `path` starts from the top of a disk, as in `/p` and `C:/p`.
+pub fn is_full_path(path: str) -> bool {
+    if path.starts_with("/") { return true }
+    if path.len() < 3 || path.byte(1) != ':' || path.byte(2) != '/' { return false }
+    let drive = path.byte(0)
+    drive >= 'a' && drive <= 'z' || drive >= 'A' && drive <= 'Z'
+}
+
+/// Two commands to run one after the other. The PowerShell that comes with Windows doesn't know `&&`.
+pub fn one_then(first: str, next: str, system: System) -> str {
+    if system == .Windows { "$first   then   $next" } else { "$first && $next" }
+}
+
+/// `command` as one line for Windows's `cmd`, which wants `\` in the program's path.
+pub fn cmd_line(command: Vec<str>) -> str {
+    let line: Vec<str> = []
+    for i in 0..command.len() {
+        let word = if i == 0 { command[i].replace("/", "\\") } else { command[i].clone() }
+        let special = word.is_empty()
+        for mark in [" ", "\t", "\"", "&", "|", "<", ">", "^", "(", ")", ";", ",", "="] {
+            if word.contains(mark) { special = true }
+        }
+        line.push(if special { "\"${word.replace("\"", "\"\"")}\"" } else { word })
+    }
+    std.text.join(line, " ")
+}

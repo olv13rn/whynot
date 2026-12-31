@@ -381,3 +381,10 @@ test "Vite told in its config to keep its port isn't said to pick another" {
         assert check_node("/p")? == [unsure("Port 5173 is already used by node", "If that isn't this project already running, close it: lsof -ti tcp:5173 -sTCP:LISTEN | xargs kill")]
     }
 }
+test "nvm on Windows needs a second command" {
+    let m = Pretend { system: .Windows, tools: [("node", "v18.0.0"), ("npm", ""), ("nvm", "")] }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/package.json", "{\"engines\": {\"node\": \">=22\"}}")?
+        assert check_node("/p")? == [broken("Needs Node >=22, but you have 18.0.0 (from package.json)", "nvm install 22   then   nvm use 22")]
+    }
+}

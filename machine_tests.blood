@@ -77,6 +77,7 @@ test "reads a virtual environment's version without running it" {
         assert Machine.version("/p/uvenv/bin/python") == .Some("Python 3.11.9")
     }
 }
+@target(os: "macos")
 test "an environment whose Python is a link to nothing has no version" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Process.Test } {
         let temp = std.test.TempDir.new()?
@@ -145,7 +146,8 @@ test "lists a package whose record is damaged by its folder's name" {
         defer std.test.TempDir.close_quiet(move temp)
         put("$root/whynot_whole-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: whynot-whole\n")?
         std.sys.Fs.make_dir_all("$root/whynot_damaged-1.0.dist-info")?
-        let printed = answer_of("python3", ["-I", "-c", "import sys\nsys.path.append(sys.argv[1])\n$LIST_PACKAGES", root.clone()], root) ?? ""
+        let python = if this_system() == .Windows { "python" } else { "python3" }
+        let printed = answer_of(python, ["-I", "-c", "import sys\nsys.path.append(sys.argv[1])\n$LIST_PACKAGES", root.clone()], root, this_system()) ?? ""
         let names = printed.lines()
         assert names.contains("whynot-whole") && names.contains("whynot_damaged")
     }
@@ -153,17 +155,20 @@ test "lists a package whose record is damaged by its folder's name" {
 
 fn sh(script: str) -> std.sys.Command { std.sys.argv_command(["sh", "-c", script.clone()]) }
 
+@target(os: "macos")
 test "a program that ends well is fine" {
     provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         assert run_live(sh("exit 0"))? == Ending { ok: true }
     }
 }
+@target(os: "macos")
 test "shows a program's errors and keeps them" {
     provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         assert run_live(sh("echo oh no >&2; exit 3"))? == Ending { ok: false, errors: "oh no\n" }
         assert std.sys.Stdio.Capture.stderr_text()? == "oh no\n"
     }
 }
+@target(os: "macos")
 test "keeps only the end of very long errors" {
     provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         let end = run_live(sh("i=0; while [ $$i -lt 9000 ]; do echo 'a long line of nothing' >&2; i=$$((i+1)); done; echo last >&2; exit 1"))?
@@ -171,11 +176,13 @@ test "keeps only the end of very long errors" {
         assert end.errors.len() <= 70000
     }
 }
+@target(os: "macos")
 test "a program that leaves something running in the background still ends" {
     provide { std.sys.SystemProcess, std.sys.Signals.Test, std.sys.Stdio.Capture } {
         assert run_live(sh("sleep 3 & echo done >&2; exit 1"))? == Ending { ok: false, errors: "done\n" }
     }
 }
+@target(os: "macos")
 test "being told to stop is not a crash" {
     provide { std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
         assert run_live(sh("kill -TERM $$PPID; exec sleep 20"))? == Ending { ok: false, stopped: true }
@@ -186,5 +193,139 @@ test "finds a package manager without running it" {
         install("pnpm")?
         assert Machine.version("pnpm") == .Some("")
         assert Machine.version("yarn") == .None
+    }
+}
+
+/// Pretends that a command whose line has the first text in it prints the second, and that any other command fails.
+/// On Windows every one must stop Python from downloading itself, and must not follow an environment that is turned on.
+layer std.sys.Process.Answers(answers: Vec<(str, str)>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let settings = cmd.env.clone() ?? []
+        if !settings.contains("PYTHON_MANAGER_AUTOMATIC_INSTALL=false") { fail std.sys.IoError { kind: .Invalid, path: "a tool that may download something" } }
+        if !settings.contains("NoDefaultCurrentDirectoryInExePath=1") { fail std.sys.IoError { kind: .Invalid, path: "a script that may start a file of the project" } }
+        if settings.any({ s => s.starts_with("VIRTUAL_ENV=") }) { fail std.sys.IoError { kind: .Invalid, path: "a tool that may start the project's own Python" } }
+        if !settings.contains("KEPT=yes") { fail std.sys.IoError { kind: .Invalid, path: "a tool without the person's settings" } }
+        let line = std.sys.win_command_line_for(cmd)
+        for a in answers { if line.contains(a.0) { return said(a.1) } }
+        std.sys.Output { status: .Code { code: 1 }, ..said("") }
+    }
+    ..
+}
+
+/// Puts empty programs on the pretend Windows `PATH`, where the project's own environment comes first.
+fn install_on_windows(files: Vec<str>) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("PATH", "C:\\P\\.venv\\Scripts;C:\\Tools;C:\\my shims")
+    std.sys.Env.Test.set("KEPT", "yes")
+    std.sys.Env.Test.set("VIRTUAL_ENV", "C:\\p\\.venv")
+    for file in files { put("C:/$file", "")? }
+}
+
+test "finds programs the Windows way" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Answers([("node.exe --version", "v24.1.0\r\n")]), Machine.Live("C:/p", .Windows) } {
+        install_on_windows(["Tools/node.exe", "Tools/npm", "Tools/npm.cmd", "Tools/yarn"])?
+        assert Machine.version("node") == .Some("v24.1.0")
+        assert Machine.version("npm") == .Some("")
+        assert Machine.version("yarn") == .None
+        assert Machine.version("nvm") == .None
+        put("C:/Tools/nvm.exe", "")?
+        assert Machine.version("nvm") == .Some("")
+    }
+}
+test "asks a Python that is a script through cmd" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Answers([("/c \"\"C:\\my shims\\python.bat\" --version\"", "Python 3.11.9\r\n")]), Machine.Live("C:/p", .Windows) } {
+        install_on_windows(["my shims/python.bat"])?
+        assert Machine.python_name() == "python"
+        assert Machine.version("python") == .Some("Python 3.11.9")
+        assert Machine.python_packages() == .None
+    }
+}
+test "uses py when python isn't really there" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Answers([("py.exe --version", "Python 3.13.0\r\n"), ("py.exe -I -c", "flask\r\nhttpx\r\n")]), Machine.Live("C:/p", .Windows) } {
+        assert Machine.python_name() == "python"
+        install_on_windows(["Tools/python.exe", "Tools/py.exe"])?
+        assert Machine.version("python") == .None
+        assert Machine.python_name() == "py"
+        assert Machine.version("py") == .Some("Python 3.13.0")
+        assert Machine.python_packages() == .Some(["flask", "httpx"])
+    }
+}
+test "a Windows program from the project's own folder is never run" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Answers([("", "wrong")]), Machine.Live("C:/p", .Windows) } {
+        install_on_windows(["P/.venv/Scripts/python.exe", "P/.venv/Scripts/node.exe", "python/python.exe"])?
+        put("C:/P/.venv/pyvenv.cfg", "home = C:\\python\r\nversion = 3.12.1\r\n")?
+        assert Machine.python_name() == "python"
+        assert Machine.version("python") == .Some("Python 3.12.1")
+        assert Machine.version("node") == .None
+        assert Machine.python_packages() == .None
+    }
+}
+test "a Windows environment whose Python was removed has no version" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, Machine.Live("C:/p", .Windows) } {
+        put("C:/p/.venv/pyvenv.cfg", "home = C:\\python\r\nversion = 3.12.1\r\n")?
+        put("C:/p/.venv/Scripts/python.exe", "")?
+        assert Machine.version("C:/p/.venv/Scripts/python.exe") == .None
+        put("C:/python/python.exe", "")?
+        assert Machine.version("C:/p/.venv/Scripts/python.exe") == .Some("Python 3.12.1")
+    }
+}
+test "asks Windows who has a port" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Answers([("netstat.exe -ano", NETSTAT), ("tasklist.exe /FI \"PID eq 4321\" /FO CSV /NH", "\"node.exe\",\"4321\",\"Console\",\"1\",\"45,000 K\"\r\n")]), Machine.Live("C:/p", .Windows) } {
+        std.sys.Env.Test.set("KEPT", "yes")
+        std.sys.Env.Test.set("SystemRoot", "C:\\Windows")
+        assert Machine.port_user(3000) == .Some(PortUser { program: "node", pid: 4321 })
+        assert Machine.port_user(3001) == .None
+    }
+}
+test "starts a .cmd file through cmd" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("ComSpec", "C:\\Windows\\System32\\cmd.exe")
+        install_on_windows(["Tools/npm.cmd", "Tools/node.exe", "p/tools/start.bat"])?
+        let npm = command_for(["npm", "run", "dev", "--", "a b"], "C:/p", .Windows)
+        assert std.sys.win_command_line_for(npm) == "C:\\Windows\\System32\\cmd.exe /d /s /c \"C:\\Tools\\npm.cmd run dev -- \"a b\"\""
+        let script = command_for([".\\tools\\start.bat"], "C:/p", .Windows)
+        assert script.raw_win_args == .Some("/d /s /c \"C:\\p\\tools\\start.bat\"")
+        let node = command_for(["node", "a.js"], "C:/p", .Windows)
+        assert node.program == "node" && node.args == ["a.js"]
+        let nothing = command_for(["nothing"], "C:/p", .Windows)
+        assert nothing.program == "nothing"
+        let mac = command_for(["npm", "start"], "/p", .Mac)
+        assert mac.program == "npm" && mac.args == ["start"]
+    }
+}
+
+fn cmd(script: str) -> std.sys.Command needs { std.sys.Env } { std.sys.shell_command_for(.Windows, script) }
+
+@target(os: "windows")
+test "a Windows program that ends well is fine" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        assert run_live(cmd("exit 0"))? == Ending { ok: true }
+    }
+}
+@target(os: "windows")
+test "shows a Windows program's errors and keeps them" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        assert run_live(cmd("echo oh no>&2& exit 3"))? == Ending { ok: false, errors: "oh no\r\n" }
+        assert std.sys.Stdio.Capture.stderr_text()? == "oh no\r\n"
+    }
+}
+@target(os: "windows")
+test "keeps only the end of very long errors on Windows" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        let end = run_live(cmd("(for /L %i in (1,1,9000) do @echo a long line of nothing>&2)& echo last>&2& exit 1"))?
+        assert end.errors.ends_with("last\r\n")
+        assert end.errors.len() <= 70000
+    }
+}
+@target(os: "windows")
+test "a Windows program that leaves something running in the background still ends" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture } {
+        assert run_live(cmd("start /b ping -n 5 127.0.0.1 >nul& echo done>&2& exit 1"))? == Ending { ok: false, errors: "done\r\n" }
+    }
+}
+@target(os: "windows")
+test "finds the programs that come with Windows" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, Machine.Live("C:/nowhere", .Windows) } {
+        assert (find_tool("cmd", "C:/nowhere", .Windows) ?? "").lower().ends_with("/system32/cmd.exe")
+        assert Machine.port_user(135) == .Some(PortUser { program: "svchost", pid: (Machine.port_user(135) ?? PortUser { program: "", pid: 0 }).pid })
     }
 }

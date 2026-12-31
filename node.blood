@@ -63,7 +63,11 @@ fn node_fix(want: str) -> str needs { Machine } {
     let .Some(version) = suggest(want, 1) else {
         return "Install a Node version that fits $want from https://nodejs.org"
     }
-    if Machine.version("nvm").is_some() { return "nvm install $version" }
+    if Machine.version("nvm").is_some() {
+        // The nvm for Windows is another program with the same name, and installing doesn't switch to that version.
+        let install = "nvm install $version"
+        return if Machine.system() == .Windows { one_then(install, "nvm use $version", .Windows) } else { install }
+    }
     if Machine.version("fnm").is_some() { return "fnm use --install-if-missing $version" }
     if Machine.version("mise").is_some() { return "mise use node@$version" }
     "Install Node $version from https://nodejs.org"
@@ -223,7 +227,7 @@ fn loads_settings(package: std.json.Value, command: str) -> bool {
 /// The different ports that the settings files in `dir` set.
 fn ports_in_settings(dir: str) -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
     let ports: Vec<u64> = []
-    for file in [".env", ".env.local", ".env.development", ".env.development.local"] {
+    for file in SETTINGS_FILES {
         if read_if_there("$dir/$file")? is .Some(text) {
             if port_setting(text) is .Some(port) && !ports.contains(port) { ports.push(port) }
         }

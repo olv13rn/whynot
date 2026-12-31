@@ -537,3 +537,98 @@ test "an environment whose Python is a link to nowhere is broken" {
         assert check_python("/p")? == [broken("The virtual environment in .venv is broken: its Python is gone", "python3 -m venv --clear .venv && .venv/bin/pip install -r requirements.txt")]
     }
 }
+
+/// A Windows computer with Python 3.12 and a project environment that has the same.
+fn windows() -> Pretend {
+    Pretend { system: .Windows, python: "python", tools: [("python", "Python 3.12.0"), ("/p/.venv/Scripts/python.exe", "Python 3.12.0")] }
+}
+
+/// Makes a virtual environment the way Windows does, from the Python in `home`.
+fn put_windows_venv(home: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/p/.venv/pyvenv.cfg", "home = $home\r\nversion = 3.12.0\r\n")?
+    put("/p/.venv/Scripts/python.exe", "")?
+    std.sys.Fs.make_dir_all("/p/.venv/Lib/site-packages")?
+}
+
+test "making an environment on Windows" {
+    let m = Pretend { ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "python -m venv .venv   then   .venv\\Scripts\\pip install -r requirements.txt")]
+    }
+    let only_py = Pretend { python: "py", tools: [("py", "Python 3.12.0")], ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(only_py) } {
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet: there is no virtual environment", "py -m venv .venv   then   .venv\\Scripts\\pip install -r requirements.txt")]
+    }
+}
+test "finds the packages in a Windows environment" {
+    let m = Pretend { ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/python/python.exe", "")?
+        put_windows_venv("/python")?
+        put("/p/requirements.txt", "flask\nhttpx\n")?
+        put("/p/.venv/Lib/site-packages/flask-3.0.dist-info/METADATA", "")?
+        assert check_python("/p")? == [broken("1 package isn't installed: httpx", ".venv\\Scripts\\pip install -r requirements.txt")]
+        put("/p/.venv/Lib/site-packages/httpx-0.27.dist-info/METADATA", "")?
+        assert check_python("/p")? == [good("Packages are installed")]
+    }
+}
+test "a Windows environment made by uv has no pip" {
+    let m = Pretend { tools: [("uv", "uv 0.9"), ("/p/.venv/Scripts/python.exe", "Python 3.12.0")], ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/python/python.exe", "")?
+        put_windows_venv("/python")?
+        put("/p/requirements.txt", "flask\nhttpx\n")?
+        put("/p/.venv/Lib/site-packages/flask-3.0.dist-info/METADATA", "")?
+        assert check_python("/p")? == [broken("1 package isn't installed: httpx", "uv pip install --python .venv\\Scripts\\python.exe -r requirements.txt")]
+    }
+}
+test "a Windows environment is broken when its Python was removed" {
+    let m = Pretend { ..windows() }
+    let gone = broken("The virtual environment in .venv is broken: its Python is gone", "python -m venv --clear .venv   then   .venv\\Scripts\\pip install -r requirements.txt")
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put_windows_venv("/python")?
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [gone.clone()]
+    }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.0\n")?
+        put("/p/.venv/bin/python", "")?
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [gone]
+    }
+}
+test "Python from the Microsoft Store can look missing when it isn't" {
+    let m = Pretend { ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put_windows_venv("C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0")?
+        put("/p/requirements.txt", "flask\n")?
+        assert check_python("/p")? == [broken("The packages aren't installed yet", ".venv\\Scripts\\pip install -r requirements.txt")]
+    }
+}
+test "the wrong Python in a Windows environment" {
+    let m = Pretend { tools: [("python", "Python 3.12.0"), ("/p/.venv/Scripts/python.exe", "Python 3.9.6")], ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/python/python.exe", "")?
+        put_windows_venv("/python")?
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\nrequires-python = \">=3.11\"\n")?
+        assert check_python("/p")? == [broken("Needs Python >=3.11, but .venv has 3.9.6 (from pyproject.toml)", "python -m venv --clear .venv   then   .venv\\Scripts\\pip install -e .")]
+    }
+}
+test "pyenv on Windows" {
+    let m = Pretend { tools: [("python", "Python 3.9.6"), ("pyenv", "")], ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/pyproject.toml", "[project]\nname = \"x\"\nrequires-python = \">=3.11\"\n")?
+        assert check_python("/p")? == [broken("Needs Python >=3.11, but you have 3.9.6 (from pyproject.toml)", "pyenv install 3.11   then   pyenv local 3.11")]
+    }
+}
+test "starts a Python project the Windows way" {
+    let m = Pretend { python: "py", ..windows() }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/main.py", "print('hi')\n")?
+        assert python_start("/p")? == .Some("py main.py")
+        put_windows_venv("/python")?
+        assert python_start("/p")? == .Some(".venv\\Scripts\\python main.py")
+    }
+}

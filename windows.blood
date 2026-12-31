@@ -1,0 +1,153 @@
+/// Errors that only Windows gives, most of them from projects that were made on a Mac or Linux.
+namespace whynot
+
+/// Commands of a Mac or Linux terminal that Windows doesn't have.
+const UNIX_COMMANDS: [str; 24] = [
+    "rm", "cp", "mv", "ls", "cat", "touch", "export", "source", "chmod", "ln", "sh", "bash", "zsh", "sleep", "which", "grep", "sed", "awk",
+    "head", "tail", "true", "kill", "pkill", "open",
+]
+
+const IN_USE: str = "Close anything that may have it open, such as your editor or another copy of the project, then try again"
+
+/// `line` of a program's errors with `/` in its paths, so that they read the same as a Mac's. Python writes each `\` twice.
+/// Its message about a mistake in the code can quote that code, so it stays as it is.
+fn tidy_line(line: str) -> str {
+    if line.starts_with("SyntaxError: ") { line.clone() } else { line.replace("\\\\", "\\").replace("\\", "/") }
+}
+
+/// Whether `name` looks like a setting, such as `NODE_ENV`.
+fn is_setting_name(name: str) -> bool {
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_') { return false }
+    }
+    name.len() > 1
+}
+
+/// `name` is the first word of a command that `cmd` couldn't find.
+fn unknown_to_cmd(name: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+    let in_wsl = "Run the project in WSL, which is Linux inside Windows: https://learn.microsoft.com/windows/wsl/install"
+    if name == "." { return crash("The project starts a script with ./ in front, which only works on a Mac or Linux", in_wsl) }
+    if is_one_of(name, UNIX_COMMANDS) { return crash("The project runs $name, a Mac and Linux command that Windows doesn't have", in_wsl) }
+    if is_setting_name(name) {
+        let add = if manager == "npm" { "install" } else { "add" }
+        return crash(
+            "The script sets $name in front of a command, which only works on a Mac or Linux",
+            "$manager $add -D cross-env   then put cross-env in front of $name in that script",
+        )
+    }
+    command_missing(name, manager, listed, .Windows)
+}
+
+fn port_refused(port: u64) -> Option<Crash> {
+    crash("Windows won't let the project use port $port", "Use another port. Windows may keep this one for itself, or another program may have it")
+}
+
+fn file_in_use(path: str) -> Option<Crash> { crash("Windows won't let the project change $path", IN_USE) }
+
+/// The path at the end of a Windows error in Python, such as `Access is denied: 'a.db'`. The words before it depend on the
+/// language of Windows, and can have a `'` in them.
+fn path_at_end(rest: str) -> Option<str> {
+    let pair = std.text.rsplit_once(rest, ": '") catch { std.NotFound {} => { return .None } }
+    if !pair.after.ends_with("'") { return .None }
+    pair.after.split("'").get_cloned(0)
+}
+
+fn windows_node_line(line: str) -> Option<Crash> {
+    let error = after_start(line, "npm error ") ?? after_start(line, "npm ERR! ") ?? line
+    if after_start(error, "Error: listen EACCES: permission denied ") is .Some(rest) {
+        let .Some(address) = read_address(rest) else { return .None }
+        return port_refused(address.1)
+    }
+    let in_shell = "In the code, add shell: true to the options of that spawn call"
+    if between(error, "Error: spawn ", " ENOENT") is .Some(name) {
+        if !is_one_of(name, NODE_TOOLS) && !is_one_of(name, ["npm", "npx", "yarn", "pnpm"]) { return .None }
+        return crash("The code starts $name in a way that only works on a Mac or Linux", in_shell)
+    }
+    if error == "Error: spawn EINVAL" {
+        return crash("Node won't start one of the project's programs. On Windows that is usually a .cmd file, such as npm", in_shell)
+    }
+    for start in ["Error: EPERM: operation not permitted, ", "Error: EBUSY: resource busy or locked, "] {
+        let .Some(rest) = after_start(error, start) else { continue }
+        if rest.starts_with("symlink ") {
+            return crash("Windows won't let the project make a link to another file", "Turn on Developer Mode in the Windows settings, then try again")
+        }
+        let .Some(path) = between(rest, "'", "'") else { return .None }
+        return file_in_use(path)
+    }
+    if error.starts_with("Error [ERR_UNSUPPORTED_ESM_URL_SCHEME]: ") && error.contains("On Windows, absolute paths must be valid file:// URLs") {
+        return crash(
+            "The code imports a file by its full path, which doesn't work on Windows",
+            "In the code, change that path to pathToFileURL(path).href, which comes from node:url",
+        )
+    }
+    .None
+}
+
+fn windows_python_line(line: str, place: str) -> Option<Crash> {
+    if line.starts_with("Python was not found; run without arguments to install from the Microsoft Store") {
+        return crash(
+            "The project runs Python, which isn't installed under that name",
+            "If it runs python3, use python or py instead. If not, install Python from https://www.python.org/downloads",
+        )
+    }
+    if line.starts_with("No Python at '") {
+        return crash("The virtual environment is broken: its Python is gone", "Make it again: whynot shows the command")
+    }
+    if between(line, "error while attempting to bind on address (", ")") is .Some(address) {
+        // An address of the newer kind has two more numbers after the port.
+        let .Some(port) = read_number(address.split(", ").get_cloned(1) ?? "") else { return .None }
+        if line.contains("only one usage of each socket address") { return port_taken(port, .Windows) }
+        if line.contains("forbidden by its access permissions") { return port_refused(port) }
+        return .None
+    }
+    if line.starts_with("OSError: [WinError 10048] ") {
+        return crash("The port this project wants is already in use", "Close the other program that has it, or start this one on another port")
+    }
+    if line.starts_with("PermissionError: [WinError 10013] ") {
+        return crash(
+            "Windows won't let the project use the port it wants",
+            "Start the project on another port. Windows may keep this one for itself, or another program may have it",
+        )
+    }
+    for start in ["PermissionError: [WinError 32] ", "PermissionError: [WinError 5] "] {
+        if after_start(line, start) is .Some(rest) {
+            let .Some(path) = path_at_end(rest) else { return .None }
+            return file_in_use(path)
+        }
+    }
+    for start in ["FileNotFoundError: [WinError 2] ", "FileNotFoundError: [WinError 3] "] {
+        let .Some(rest) = after_start(line, start) else { continue }
+        if path_at_end(rest) is .Some(path) { return file_not_there(path) }
+        if !place.ends_with("in _execute_child") { return .None }
+        return crash(
+            "The code runs a program that isn't installed, and Windows doesn't say which one",
+            "Find the line in the code that starts it. A .cmd file such as npm needs its full name there: npm.cmd",
+        )
+    }
+    if line.starts_with("SyntaxError: (unicode error) 'unicodeescape' codec can't decode bytes ") {
+        let .Some(at) = code_place(place) else { return .None }
+        return crash(
+            "Python misreads a Windows path in the code, in ${at.0} on line ${at.1}",
+            "Put an r in front of the quotes around that path, as in r\"C:\\Users\"",
+        )
+    }
+    if (line.starts_with("UnicodeEncodeError: ") || line.starts_with("UnicodeDecodeError: ")) && line.contains(": 'charmap' codec can't ") {
+        return crash(
+            "Python is using an older Windows text setting, which lacks a character the project uses",
+            "Switch Python to UTF-8, then open a new terminal: setx PYTHONUTF8 1",
+        )
+    }
+    .None
+}
+
+/// Explain `line` if it's an error that means something else on Windows, or that only Windows gives. `place` is the
+/// `File "...", line ...` that Python printed just above, or empty.
+fn windows_line(line: str, place: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+    if line.starts_with("'") && line.ends_with("' is not recognized as an internal or external command,") {
+        let .Some(name) = between(line, "'", "'") else { return .None }
+        return unknown_to_cmd(name, manager, listed)
+    }
+    if windows_node_line(line) is .Some(found) { return .Some(found) }
+    windows_python_line(line, place)
+}

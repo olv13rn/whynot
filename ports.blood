@@ -188,3 +188,22 @@ pub fn service_on(port: u64) -> Option<str> {
     if port == 9200 { return .Some("Elasticsearch") }
     .None
 }
+
+/// The number of the program that listens on `port`, in the output of Windows's `netstat -ano`.
+///
+/// A port that listens has nothing at the other end. The word for its state depends on the language of Windows.
+pub fn pid_in_netstat(text: str, port: u64) -> Option<u64> {
+    for line in text.lines() {
+        let row = line.split(" ").filter { word => !word.is_empty() }
+        if row.len() < 5 || row[0] != "TCP" || !row[1].ends_with(":$port") { continue }
+        if row[2] == "0.0.0.0:0" || row[2] == "[::]:0" { return read_number(row[row.len() - 1]) }
+    }
+    .None
+}
+
+/// The program named in the output of Windows's `tasklist /FO CSV /NH`.
+pub fn program_in_tasklist(text: str) -> Option<str> {
+    if !text.starts_with("\"") { return .None }
+    let .Some(name) = between(text, "\"", "\"") else { return .None }
+    .Some(std.text.strip_suffix(name, ".exe") ?? name)
+}

@@ -1,12 +1,26 @@
 /// The checks that every kind of project shares.
 namespace whynot
 
-/// The text of `path` without any byte-order mark, or `.None` if there is no such file.
+/// The settings files that a project's programs read.
+const SETTINGS_FILES: [str; 4] = [".env", ".env.local", ".env.development", ".env.development.local"]
+
+/// The text in `bytes` if they are UTF-16, which the PowerShell that comes with Windows writes, or `.None`.
+fn read_utf16(bytes: Vec<u8>) -> Option<str> {
+    if bytes.len() < 2 || bytes[0] != 0xff || bytes[1] != 0xfe { return .None }
+    let units: Vec<u16> = []
+    for i in 1..bytes.len() / 2 { units.push(bytes[2 * i].to_u16() | (bytes[2 * i + 1].to_u16() << 8)) }
+    let text = std.sys.utf16_to_utf8(units) catch { std.sys.Utf16Invalid { .. } => { return .None } }
+    .Some(text)
+}
+
+/// Whether `path` is a folder. Reading one as a file fails in different ways on a Mac and on Windows.
+fn is_folder(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(path)) is .Ok(_) }
+
+/// The text of `path` without any byte-order mark, or `.None` if there is no such file or it isn't text.
 pub fn read_if_there(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return .None }
+    if !std.sys.Fs.exists(path)? || is_folder(path) { return .None }
     let text = std.sys.Fs.read_text(path) catch {
-        std.Malformed { .. } => { return .None },
-        std.sys.IoError { kind, .. } if kind == .IsDir => { return .None },
+        std.Malformed { .. } => { return read_utf16(std.sys.Fs.read(path)?) },
         _ => ?,
     }
     .Some(std.text.strip_prefix(text, "\u{feff}") ?? text)
@@ -14,11 +28,21 @@ pub fn read_if_there(path: str) -> Option<str> needs { std.sys.Fs } fails { std.
 
 /// Compare `.env` in `dir` with the project's example file.
 pub fn check_settings(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
+    for file in SETTINGS_FILES {
+        if !std.sys.Fs.exists("$dir/$file")? || is_folder("$dir/$file") { continue }
+        if read_utf16(std.sys.Fs.read("$dir/$file")?).is_none() { continue }
+        let how = if Machine.system() == .Windows { ". In Notepad, use Save as, then Encoding" } else { "" }
+        return [Finding {
+            level: .Broken,
+            what: "$file is saved as UTF-16, which Node and Python can't read",
+            fix: .Some("Save it again as UTF-8$how"),
+        }]
+    }
     for example in [".env.example", ".env.sample", ".env.template"] {
         let .Some(wanted) = read_if_there("$dir/$example")? else { continue }
         let set: Vec<str> = []
         let found_file = false
-        for file in [".env", ".env.local", ".env.development", ".env.development.local"] {
+        for file in SETTINGS_FILES {
             if read_if_there("$dir/$file")? is .Some(text) {
                 found_file = true
                 for name in setting_names(text) { set.push(name.clone()) }
@@ -31,10 +55,11 @@ pub fn check_settings(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fa
         if missing.is_empty() { return [Finding { level: .Good, what: "All the settings in $example are set" }] }
         let optional = missing_from(missing, blank_names(wanted)).is_empty()
         if !found_file {
+            let copy = if Machine.system() == .Windows { "copy" } else { "cp" }
             return [Finding {
                 level: if optional { .Unsure } else { .Broken },
                 what: "There is no .env file, and the project comes with $example",
-                fix: .Some("cp $example .env   (then fill in your own values)"),
+                fix: .Some("$copy $example .env   (then fill in your own values)"),
             }]
         }
         let one = missing.len() == 1
@@ -74,9 +99,21 @@ pub fn check_port(port: u64) -> Vec<Finding> needs { Machine } {
             fix: .Some("Find it with docker ps, then stop it: docker stop NAME"),
         }]
     }
+    let windows = Machine.system() == .Windows
+    if windows && (program == "System" || program == "svchost") {
+        return [Finding { level: .Unsure, what: "Port $port is already used by Windows itself", fix: .Some("Use another port") }]
+    }
+    if windows && program == "wslrelay" {
+        return [Finding {
+            level: .Unsure,
+            what: "Port $port is already used by a program in WSL",
+            fix: .Some("If that isn't this project already running, close it in your WSL terminal"),
+        }]
+    }
+    let close = if windows { "taskkill /F /PID ${user.pid}" } else { "lsof -ti tcp:$port -sTCP:LISTEN | xargs kill" }
     [Finding {
         level: .Unsure,
         what: "Port $port is already used by $program",
-        fix: .Some("If that isn't this project already running, close it: lsof -ti tcp:$port -sTCP:LISTEN | xargs kill"),
+        fix: .Some("If that isn't this project already running, close it: $close"),
     }]
 }

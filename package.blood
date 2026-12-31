@@ -1,6 +1,7 @@
 Package {
     name: "whynot"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "whynot.main"
+    ffi: Ffi {}
     deps: [Dep { name: "toml", source: .Blood }]
 }

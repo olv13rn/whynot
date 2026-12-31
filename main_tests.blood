@@ -61,6 +61,7 @@ test "a file given as the folder gets a plain message" {
         assert std.sys.Stdio.Capture.stderr_text()? == "whynot: /p/a.txt is a file. Give me the project's folder instead\n"
     }
 }
+@target(os: "macos")
 test "a relative folder becomes an absolute one, so parent folders are checked too" {
     let m = Pretend { tools: [("node", "v24.0.0"), ("npm", "11.0.0")] }
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, Machine.Fake(m) } {
@@ -164,4 +165,16 @@ test "asks for the command when a project has no scripts" {
 test "shortens paths inside the project when explaining a crash" {
     let long = Crash { what: "There is a mistake in the code, in /p/quiz/score.py on line 5", fix: "Fix /p/quiz/score.py" }
     assert shorten(long, "/p") == Crash { what: "There is a mistake in the code, in quiz/score.py on line 5", fix: "Fix quiz/score.py" }
+}
+test "says what is wrong with a real folder that can't be checked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let temp = std.test.TempDir.new()?
+        let root = tidy_path(temp.path(), this_system())
+        defer std.test.TempDir.close_quiet(move temp)
+        put("$root/a.txt", "")?
+        assert folder("$root/a.txt") == .None
+        assert folder("$root/nope") == .None
+        assert std.sys.Stdio.Capture.stderr_text()? == "whynot: $root/a.txt is a file. Give me the project's folder instead\nwhynot: There is no folder called $root/nope\n"
+        assert is_full_path(folder(root) ?? "")
+    }
 }

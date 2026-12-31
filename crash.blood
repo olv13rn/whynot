@@ -106,11 +106,23 @@ fn not_allowed(path: str) -> Option<Crash> {
 }
 
 fn port_taken(port: u64, system: System) -> Option<Crash> {
-    crash("Port $port is already in use", "Close the program that has it: lsof -ti tcp:$port -sTCP:LISTEN | xargs kill")
+    let close = if system == .Windows {
+        ". To find its number: ${one_then("netstat -ano | findstr :$port", "taskkill /F /PID NUMBER", .Windows)}"
+    } else {
+        ": lsof -ti tcp:$port -sTCP:LISTEN | xargs kill"
+    }
+    crash("Port $port is already in use", "Close the program that has it$close")
 }
 
 /// How to get `name`, a program that isn't one of the project's packages.
 fn program_fix(name: str, system: System) -> str {
+    if system == .Windows {
+        match name {
+            "python3" | "pip3" => { return "Use ${name[0..name.len() - 1]} instead, which is its name on Windows" },
+            "python" | "pip" => { return how_to_get(.Pip) },
+            _ => {},
+        }
+    }
     match name {
         "python" | "pip" => "Use ${name}3 instead, which is its name on newer computers",
         "pnpm" | "yarn" => "npm install -g $name",
@@ -160,7 +172,7 @@ fn node_module_missing(name: str, lines: Vec<str>, manager: str, listed: Vec<str
             "Delete the node_modules folder, then run: $manager install",
         )
     }
-    if name.starts_with(".") || name.starts_with("/") {
+    if name.starts_with(".") || is_full_path(name) {
         if lines.any({ l => l.trim() == "requireStack: []" }) { return no_such_file(name) }
         return crash(
             "The code loads a file that isn't there: $name",
@@ -315,13 +327,20 @@ fn python_module_missing(name: str, listed: Vec<str>) -> Option<Crash> {
     crash("The Python package $package isn't installed", "Install the project's packages: whynot shows the command")
 }
 
-/// A mistake in the code itself. Text the program was reading, and other people's packages, don't count.
-fn python_mistake(message: str, place: str) -> Option<Crash> {
+/// The file and line that `place` names, if that is the project's own code. Text the program was reading, and other
+/// people's packages, don't count.
+fn code_place(place: str) -> Option<(str, u64)> {
     let .Some(file) = between(place, "File \"", "\"") else { return .None }
     if place.contains(", in ") || file.starts_with("<") || file.contains("/site-packages/") { return .None }
     let pair = std.text.rsplit_once(place, ", line ") catch { std.NotFound {} => { return .None } }
     let .Some(number) = read_number(pair.after) else { return .None }
-    crash("There is a mistake in the code, in $file on line $number: $message", "This one is in the code, not your setup. Fix that line")
+    .Some((file, number))
+}
+
+/// A mistake in the code itself.
+fn python_mistake(message: str, place: str) -> Option<Crash> {
+    let .Some(at) = code_place(place) else { return .None }
+    crash("There is a mistake in the code, in ${at.0} on line ${at.1}: $message", "This one is in the code, not your setup. Fix that line")
 }
 
 fn python_import(rest: str) -> Option<Crash> {
@@ -351,7 +370,7 @@ fn python_line(line: str, place: str, listed: Vec<str>, system: System) -> Optio
     }
     if (try line.split_once(": No module named ")) is .Ok(pair) {
         let program = std.path.file_name(pair.before) ?? ""
-        if pair.before.starts_with("/") && (program.starts_with("python") || program.starts_with("Python")) {
+        if is_full_path(pair.before) && (program.starts_with("python") || program.starts_with("Python")) {
             return python_module_missing(pair.after, listed)
         }
     }
@@ -398,7 +417,9 @@ fn python_network(line: str, system: System) -> Option<Crash> {
         return crash("The project tried to reach a program that isn't running", "Start what it needs, such as its database, then try again")
     }
     if (try line.split_once("OperationalError: connection to server at \"")) is .Ok(pair) {
-        if pair.before.contains(" ") || !pair.after.ends_with(" failed: Connection refused") { return .None }
+        // Windows adds its own number for the problem at the end.
+        let problem = pair.after.split(" (0x").get_cloned(0) ?? ""
+        if pair.before.contains(" ") || !problem.ends_with(" failed: Connection refused") { return .None }
         let address = pair.after.split_once("\"") catch { std.NotFound {} => { return .None } }
         let .Some(digits) = between(address.after, ", port ", " failed") else { return .None }
         let .Some(port) = read_number(digits) else { return .None }
@@ -472,9 +493,13 @@ fn shell_line(line: str, manager: str, listed: Vec<str>, system: System) -> Opti
 /// The first error that we know wins, because later ones are usually caused by it.
 pub fn explain(output: str, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     let lines = lines_without_colour(output)
+    if system == .Windows { lines = lines.map { line => tidy_line(line) } }
     let place = ""
     for whole in lines {
         let line = whole.trim()
+        if system == .Windows {
+            if windows_line(line, place, manager, listed) is .Some(found) { return .Some(found) }
+        }
         if node_line(line, lines, manager, listed, system) is .Some(found) { return .Some(found) }
         if python_line(line, place, listed, system) is .Some(found) { return .Some(found) }
         if shell_line(line, manager, listed, system) is .Some(found) { return .Some(found) }
@@ -496,7 +521,7 @@ fn names_an_error(line: str) -> bool {
 
 /// Whether `line` is part of the report around an error, not a message.
 fn is_filler(line: str) -> bool {
-    if line.is_empty() || line == "}" || line == "^" || line == "npm error" { return true }
+    if line.is_empty() || line == "}" || line == "^" || line == "npm error" || line == "operable program or batch file." { return true }
     for start in [
         "> ", "at ", "Node.js v", "(Use `node ", "npm error code ", "npm error syscall ", "npm error path ", "npm error errno ",
         "npm error A complete log ",

@@ -1,0 +1,18 @@
+namespace whynot
+
+test "a Windows path gets the slashes the checks use" {
+    assert tidy_path("C:\\Users\\me\\app", .Windows) == "C:/Users/me/app"
+    assert tidy_path("/me/odd\\name", .Mac) == "/me/odd\\name"
+}
+test "knows a full path on either system" {
+    assert is_full_path("/p/a.js") && is_full_path("C:/p/a.js") && is_full_path("d:/a.js")
+    assert !is_full_path("a.js") && !is_full_path("./a.js") && !is_full_path("node:fs") && !is_full_path("C:")
+}
+test "says two commands in a way that every Windows terminal accepts" {
+    assert one_then("a b", "c d", .Mac) == "a b && c d"
+    assert one_then("a b", "c d", .Windows) == "a b   then   c d"
+}
+test "quotes what cmd would split or read as its own" {
+    assert cmd_line(["C:/Program Files/nodejs/npm.cmd", "run", "dev"]) == "\"C:\\Program Files\\nodejs\\npm.cmd\" run dev"
+    assert cmd_line(["npm.cmd", "run", "a&b", "", "say \"hi\"", "x/y"]) == "npm.cmd run \"a&b\" \"\" \"say \"\"hi\"\"\" x/y"
+}

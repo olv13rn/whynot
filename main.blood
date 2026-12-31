@@ -1,7 +1,7 @@
 /// The `whynot` command.
 namespace whynot
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.2.0"
 
 const HELP: str = "whynot tells you why a project won't run.
 
@@ -154,7 +154,7 @@ fn folder(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
     let looked = try {
         let path = std.sys.Fs.resolve(dir)?
         let _ = std.sys.Fs.list(path)?
-        path
+        tidy_path(path, this_system())
     }
     match looked {
         .Ok(path) => .Some(path),
@@ -177,7 +177,7 @@ fn screen_width() -> u64 needs { std.sys.Tty } {
     if size is .Ok(s) && s.cols > 0 { s.cols.to_u64() } else { 80 }
 }
 
-fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Tty } fails { std.sys.IoError } {
+fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
     let .Some(path) = folder(dir) else { return 2 }
     let checked = provide { Machine.Live(path.clone(), this_system()) } { check_all(path)? }
     let .Some(found) = checked else {
@@ -190,13 +190,14 @@ fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
 }
 
 /// Whether to colour what goes to `stream` (1 for output, 2 for errors).
-fn in_colour(stream: i32) -> bool needs { std.sys.Stdio, std.sys.Env } {
-    std.sys.Stdio.is_tty(stream) && std.sys.Env.var("NO_COLOR").is_none()
+fn in_colour(stream: i32) -> bool needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    // A Windows terminal has to be asked to show colour, and very old ones can't.
+    std.sys.Stdio.is_tty(stream) && std.sys.Env.var("NO_COLOR").is_none() && std.sys.enable_vt_fd(stream)
 }
 
 /// Run `cmd` in the absolute folder `path`. If it fails, check the setup of `kind` (every part if it's empty) and
 /// explain the error.
-fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
     cmd.cwd = path.clone()
     let crash: Option<Crash> = .None
     let end = run_live(cmd) catch {
@@ -224,7 +225,7 @@ fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sy
     end
 }
 
-fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.os.Libc } fails { std.sys.IoError } {
     let .Some(path) = folder(dir) else { return 2 }
     let parts = provide { Machine.Live(path.clone(), this_system()) } { halves(path)? }
     if parts.is_empty() {
@@ -248,7 +249,7 @@ fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
     2
 }
 
-fn answer(ask: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty } fails { std.sys.IoError } {
+fn answer(ask: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty, std.os.Libc } fails { std.sys.IoError } {
     match ask {
         .Help => { std.sys.Stdio.write_out(HELP)?; 0 },
         .Version => { std.sys.Stdio.write_out("whynot $VERSION\n")?; 0 },
@@ -256,17 +257,17 @@ fn answer(ask: Ask) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sy
         .Run { dir } => start(dir)?,
         .RunCommand { dir, command } => {
             let .Some(path) = folder(dir) else { return 2 }
-            let end = run(std.sys.argv_command(command), path, "")?
+            let end = run(command_for(command, path, this_system()), path, "")?
             if end.ok || end.stopped { 0 } else { 1 }
         },
         .Wrong { why } => { std.sys.Stdio.eprintln("whynot: $why\nFor help, use: whynot --help"); 2 },
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Tty, std.os.Libc } {
     answer(read_args(std.os.args())) catch {
         std.sys.IoError { path, kind } => {
-            let here = std.sys.Fs.resolve(".") ?? ""
+            let here = tidy_path(std.sys.Fs.resolve(".") ?? "", this_system())
             std.sys.Stdio.eprintln("whynot: I couldn't read ${short_path(path, here)}: ${kind.message()}")
             2
         },

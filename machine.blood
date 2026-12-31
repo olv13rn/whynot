@@ -17,28 +17,96 @@ const STOP_TIME: u64 = 3 * SECOND
 pub struct Ending { ok: bool, stopped: bool = false, errors: str = "" }
 
 /// What the program at `path` prints, or `.None` if it fails or takes too long.
-fn answer_of(path: str, args: Vec<str>, dir: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command(path)
-    cmd.args = args.clone()
+fn answer_of(path: str, args: Vec<str>, dir: str, system: System) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let whole: Vec<str> = [path.clone()]
+    for arg in args { whole.push(arg.clone()) }
+    let cmd = if is_script(path, system) { std.sys.shell_command_for(.Windows, cmd_line(whole)) } else { std.sys.argv_command(whole) }
+    cmd.stdout = .Capture
+    if system == .Windows { cmd.env = .Some(settings_for_asking()) }
     cmd.cwd = dir.clone()
     cmd.timeout_ns = ANSWER_TIME
     let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => { return .None } }
     if !out.timed_out && out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
 }
 
+/// Whether Windows can only start the program at `path` through `cmd`. Tools like npm are such files there.
+fn is_script(path: str, system: System) -> bool { system == .Windows && std.sys.win_is_batch_extension(path) }
+
+/// This terminal's settings, changed so that asking a tool about itself on Windows has no other effect. Without that,
+/// Python's installer can download Python, `py` starts the Python of the environment that is turned on, and a tool that is
+/// a script can start a file of the project that has the name it looks for.
+fn settings_for_asking() -> Vec<str> needs { std.sys.Env } {
+    let settings: Vec<str> = ["PYTHON_MANAGER_AUTOMATIC_INSTALL=false", "NoDefaultCurrentDirectoryInExePath=1"]
+    for pair in std.sys.Env.vars() {
+        let name = pair.0.upper()
+        // Windows keeps the folder of each drive under names that start with `=`, which aren't settings.
+        if name.is_empty() || name.starts_with("=") { continue }
+        if name != "PYTHON_MANAGER_AUTOMATIC_INSTALL" && name != "VIRTUAL_ENV" { settings.push("${pair.0}=${pair.1}") }
+    }
+    settings
+}
+
 /// The path of `tool` on `PATH`. A file from the project in `dir` doesn't count, unless it's a Python: that's how
 /// an environment the person has turned on shows up.
-fn find_tool(tool: str, dir: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    for folder in std.path.split_paths(std.sys.Env.var("PATH") ?? "") {
-        if !folder.starts_with("/") || in_project(folder, dir) && !tool.starts_with("python") { continue }
-        if std.sys.which("$folder/$tool", .AllowScripts) is .Some(path) { return .Some(path) }
+fn find_tool(tool: str, dir: str, system: System) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let kind = if system == .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    for listed in std.path.split_paths_in(kind, std.sys.Env.var("PATH") ?? "") {
+        let folder = tidy_path(listed, system)
+        if !is_full_path(folder) || in_project(folder, dir, system) && !tool.starts_with("python") { continue }
+        if std.sys.which_for(kind, "$folder/$tool", .AllowScripts) is .Some(path) { return .Some(tidy_path(path, system)) }
     }
     .None
 }
 
-fn in_project(path: str, dir: str) -> bool { path.starts_with("$dir/") }
+/// Whether `path` is inside the folder `dir`. Windows takes capital and small letters in a path as the same.
+fn in_project(path: str, dir: str, system: System) -> bool {
+    if system == .Windows { path.lower().starts_with("${dir.lower()}/") } else { path.starts_with("$dir/") }
+}
 
-/// Whether nvm is set up. It's a function in the person's shell, so there is no program to find.
+/// `command` as a program to start in the folder `dir`. Windows can only start some programs, such as npm, through `cmd`.
+pub fn command_for(command: Vec<str>, dir: str, system: System) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let plain = std.sys.argv_command(command)
+    if system == .Mac { return plain }
+    let program = tidy_path(command[0], system)
+    if program.contains("/") && !is_full_path(program) { program = "$dir/${std.text.strip_prefix(program, "./") ?? program}" }
+    let .Some(path) = std.sys.which_for(.Windows, program, .AllowScripts) else { return plain }
+    if !is_script(path, system) { return plain }
+    let whole = command.clone()
+    whole[0] = path
+    std.sys.shell_command_for(.Windows, cmd_line(whole))
+}
+
+/// The computer's own Python: the command that starts it, and its path if there is one.
+///
+/// On Windows it can be `python`, or only `py`. A `python` can also be there that does nothing but offer the
+/// Microsoft Store, so this asks each one.
+fn find_python(dir: str, system: System) -> (str, Option<str>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    if system == .Mac { return ("python3", find_tool("python3", dir, system)) }
+    for name in ["python", "py"] {
+        let .Some(path) = find_tool(name, dir, system) else { continue }
+        if in_project(path, dir, system) || answer_of(path, ["--version"], dir, system).is_some() { return (name.clone(), .Some(path)) }
+    }
+    ("python", .None)
+}
+
+/// The program that has `port`, asked with `lsof`.
+fn mac_port_user(port: u64, dir: str) -> Option<PortUser> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = find_tool("lsof", dir, .Mac) ?? "/usr/sbin/lsof"
+    let .Some(printed) = answer_of(path, ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpc"], dir, .Mac) else { return .None }
+    program_in_lsof(printed)
+}
+
+/// The program that has `port`, asked with the tools that come with Windows.
+fn windows_port_user(port: u64, dir: str) -> Option<PortUser> needs { std.sys.Process, std.sys.Env } {
+    let tools = "${tidy_path(std.sys.Env.var("SystemRoot") ?? "C:/Windows", .Windows)}/System32"
+    let .Some(ports) = answer_of("$tools/netstat.exe", ["-ano"], dir, .Windows) else { return .None }
+    let .Some(pid) = pid_in_netstat(ports, port) else { return .None }
+    let .Some(printed) = answer_of("$tools/tasklist.exe", ["/FI", "PID eq $pid", "/FO", "CSV", "/NH"], dir, .Windows) else { return .None }
+    let .Some(program) = program_in_tasklist(printed) else { return .None }
+    .Some(PortUser { program, pid })
+}
+
+/// Whether nvm is set up on a Mac. It's a function in the person's shell, so there is no program to find.
 fn has_nvm() -> bool needs { std.sys.Env, std.sys.Fs } {
     let places = ["/opt/homebrew/opt/nvm", "/usr/local/opt/nvm"].to_vec()
     if std.sys.Env.var("NVM_DIR") is .Some(dir) { places.push(dir) }
@@ -59,17 +127,14 @@ fn really_there(path: str) -> bool needs { std.sys.Fs } {
 /// if the environment doesn't say.
 ///
 /// This reads its settings file: the Python itself is a file in the project, so running it could run anything.
-fn environment_version(path: str) -> Option<str> needs { std.sys.Fs } {
+fn environment_version(path: str, system: System) -> Option<str> needs { std.sys.Fs } {
     if !really_there(path) { return .None }
     let bin = std.path.parent(path) ?? ""
     let root = std.path.parent(bin) ?? ""
     let text = std.sys.Fs.read_text("$root/pyvenv.cfg") ?? ""
-    for line in text.lines() {
-        let at = line.find("=") catch { std.NotFound {} => { continue } }
-        let name = line[0..at].clone().trim()
-        if name == "version" || name == "version_info" {
-            return .Some("Python ${line[at + 1..line.len()].clone().trim()}")
-        }
+    if system == .Windows && windows_python_gone(text) { return .None }
+    for name in ["version", "version_info"] {
+        if venv_setting(text, name) is .Some(version) { return .Some("Python $version") }
     }
     .Some("")
 }
@@ -90,7 +155,7 @@ for package in metadata.distributions(path=places):
 /// download one, so those are only looked for.
 fn can_ask(tool: str) -> bool {
     if tool.starts_with("python") { return true }
-    for name in ["node", "uv", "poetry", "pipenv", "pyenv"] {
+    for name in ["py", "node", "uv", "poetry", "pipenv", "pyenv"] {
         if tool == name { return true }
     }
     false
@@ -101,26 +166,25 @@ fn can_ask(tool: str) -> bool {
 /// `version` is `.None` for a tool that is there but fails, and empty for one that `can_ask` rules out.
 pub layer Machine.Live(dir: str, system: System): Machine needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     fn system() -> System { system }
-    fn python_name() -> str { "python3" }
+    fn python_name() -> str { if system == .Mac { "python3" } else { find_python(dir, system).0 } }
     fn version(tool: str) -> Option<str> {
-        if tool == "nvm" { return if has_nvm() { .Some("") } else { .None } }
-        if tool.contains("/") { return environment_version(tool) }
-        let .Some(path) = find_tool(tool, dir) else { return .None }
-        if in_project(path, dir) { return environment_version(path) }
+        if tool == "nvm" && system == .Mac { return if has_nvm() { .Some("") } else { .None } }
+        if tool.contains("/") { return environment_version(tool, system) }
+        let .Some(path) = find_tool(tool, dir, system) else { return .None }
+        if in_project(path, dir, system) { return environment_version(path, system) }
         if !can_ask(tool) { return .Some("") }
-        let .Some(printed) = answer_of(path, ["--version"], dir) else { return .None }
+        let .Some(printed) = answer_of(path, ["--version"], dir, system) else { return .None }
         .Some(printed.trim())
     }
     fn port_user(port: u64) -> Option<PortUser> {
-        let path = find_tool("lsof", dir) ?? "/usr/sbin/lsof"
-        let .Some(printed) = answer_of(path, ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpc"], dir) else { return .None }
-        program_in_lsof(printed)
+        if system == .Windows { windows_port_user(port, dir) } else { mac_port_user(port, dir) }
     }
     fn has_setting(name: str) -> bool { std.sys.Env.var(name).is_some() }
     fn python_packages() -> Option<Vec<str>> {
-        let .Some(path) = find_tool("python3", dir) else { return .None }
-        if in_project(path, dir) { return .None }
-        let .Some(printed) = answer_of(path, ["-I", "-c", LIST_PACKAGES], dir) else { return .None }
+        let .Some(path) = find_python(dir, system).1 else { return .None }
+        // `cmd` can't pass on a program of several lines.
+        if in_project(path, dir, system) || is_script(path, system) { return .None }
+        let .Some(printed) = answer_of(path, ["-I", "-c", LIST_PACKAGES], dir, system) else { return .None }
         .Some(printed.lines().filter { name => !name.is_empty() })
     }
 }

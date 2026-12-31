@@ -84,3 +84,72 @@ test "one missing setting is called it" {
         assert check_settings("/p")? == [broken("1 setting is missing from .env: A", "Add it to .env. See .env.example for what it looks like")]
     }
 }
+test "copying the example settings on Windows" {
+    let m = Pretend { system: .Windows }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env.example", "A=1\n")?
+        assert check_settings("/p")? == [broken("There is no .env file, and the project comes with .env.example", "copy .env.example .env   (then fill in your own values)")]
+    }
+}
+test "closing a port on Windows" {
+    let m = Pretend { system: .Windows, ports: [(4000, "node")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(4000) == [unsure("Port 4000 is already used by node", "If that isn't this project already running, close it: taskkill /F /PID 4321")]
+    }
+}
+test "a port that Windows itself has can't be closed" {
+    let m = Pretend { system: .Windows, ports: [(80, "System"), (5040, "svchost")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(80) == [unsure("Port 80 is already used by Windows itself", "Use another port")]
+        assert check_port(5040) == [unsure("Port 5040 is already used by Windows itself", "Use another port")]
+    }
+}
+test "a port can belong to Linux inside Windows" {
+    let m = Pretend { system: .Windows, ports: [(3000, "wslrelay")] }
+    provide { Machine.Fake(m) } {
+        assert check_port(3000) == [unsure("Port 3000 is already used by a program in WSL", "If that isn't this project already running, close it in your WSL terminal")]
+    }
+}
+
+/// `text` the way the PowerShell that comes with Windows saves it.
+fn utf16(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = [0xff, 0xfe]
+    for i in 0..text.len() { bytes.push(text.byte(i)); bytes.push(0) }
+    bytes
+}
+
+test "reads a file that PowerShell wrote" {
+    provide { std.sys.MemFs } {
+        put("/p/requirements.txt", "")?
+        std.sys.Fs.write("/p/requirements.txt", utf16("flask\r\nhttpx\r\n"))?
+        assert read_if_there("/p/requirements.txt")? == .Some("flask\r\nhttpx\r\n")
+    }
+}
+test "a settings file that PowerShell wrote can't be read by the project" {
+    let m = Pretend { system: .Windows }
+    provide { std.sys.MemFs, Machine.Fake(m) } {
+        put("/p/.env", "")?
+        std.sys.Fs.write("/p/.env", utf16("A=1\r\n"))?
+        let found = broken(".env is saved as UTF-16, which Node and Python can't read", "Save it again as UTF-8. In Notepad, use Save as, then Encoding")
+        assert check_settings("/p")? == [found.clone()]
+        put("/p/.env.example", "A=1\n")?
+        assert check_settings("/p")? == [found]
+    }
+    let mac = Pretend {}
+    provide { std.sys.MemFs, Machine.Fake(mac) } {
+        put("/p/.env.local", "")?
+        std.sys.Fs.write("/p/.env.local", utf16("A=1\r\n"))?
+        assert check_settings("/p")? == [broken(".env.local is saved as UTF-16, which Node and Python can't read", "Save it again as UTF-8")]
+    }
+}
+test "a real folder called .env is not a settings file" {
+    let m = Pretend {}
+    provide { std.sys.SystemEnv, std.sys.SystemFs, Machine.Fake(m) } {
+        let temp = std.test.TempDir.new()?
+        let root = tidy_path(temp.path(), this_system())
+        defer std.test.TempDir.close_quiet(move temp)
+        put("$root/.env/pyvenv.cfg", "")?
+        assert read_if_there("$root/.env")? == .None
+        assert check_settings(root)? == []
+    }
+}
