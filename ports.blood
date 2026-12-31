@@ -166,10 +166,14 @@ pub fn finds_free_port(command: str) -> bool {
     false
 }
 
-/// The program named in the output of `lsof -Fpc`.
-pub fn program_in_lsof(text: str) -> Option<str> {
+/// The program in the output of `lsof -Fpc`.
+pub fn program_in_lsof(text: str) -> Option<PortUser> {
+    let pid: u64 = 0
     for line in text.lines() {
-        if line.starts_with("c") && line.len() > 1 { return .Some(line[1..line.len()].clone()) }
+        if line.len() < 2 { continue }
+        let rest = line[1..line.len()].clone()
+        if line.starts_with("p") { pid = read_number(rest) ?? 0 }
+        if line.starts_with("c") { return .Some(PortUser { program: rest, pid }) }
     }
     .None
 }

@@ -58,7 +58,8 @@ pub fn check_settings(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fa
 
 /// Say so if another program has `port`.
 pub fn check_port(port: u64) -> Vec<Finding> needs { Machine } {
-    let .Some(program) = Machine.port_user(port) else { return [] }
+    let .Some(user) = Machine.port_user(port) else { return [] }
+    let program = user.program.clone()
     if program == "ControlCenter" {
         return [Finding {
             level: .Unsure,

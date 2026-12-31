@@ -99,7 +99,9 @@ fn can_ask(tool: str) -> bool {
 /// Answers about this computer, for the project in the absolute folder `dir`.
 ///
 /// `version` is `.None` for a tool that is there but fails, and empty for one that `can_ask` rules out.
-pub layer Machine.Live(dir: str): Machine needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+pub layer Machine.Live(dir: str, system: System): Machine needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    fn system() -> System { system }
+    fn python_name() -> str { "python3" }
     fn version(tool: str) -> Option<str> {
         if tool == "nvm" { return if has_nvm() { .Some("") } else { .None } }
         if tool.contains("/") { return environment_version(tool) }
@@ -109,7 +111,7 @@ pub layer Machine.Live(dir: str): Machine needs { std.sys.Process, std.sys.Env, 
         let .Some(printed) = answer_of(path, ["--version"], dir) else { return .None }
         .Some(printed.trim())
     }
-    fn port_user(port: u64) -> Option<str> {
+    fn port_user(port: u64) -> Option<PortUser> {
         let path = find_tool("lsof", dir) ?? "/usr/sbin/lsof"
         let .Some(printed) = answer_of(path, ["-nP", "-iTCP:$port", "-sTCP:LISTEN", "-Fpc"], dir) else { return .None }
         program_in_lsof(printed)

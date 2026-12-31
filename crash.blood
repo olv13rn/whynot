@@ -105,12 +105,12 @@ fn not_allowed(path: str) -> Option<Crash> {
     crash("The project isn't allowed to use $path", "Check who owns it, and whether your account may open or change it")
 }
 
-fn port_taken(port: u64) -> Option<Crash> {
+fn port_taken(port: u64, system: System) -> Option<Crash> {
     crash("Port $port is already in use", "Close the program that has it: lsof -ti tcp:$port -sTCP:LISTEN | xargs kill")
 }
 
 /// How to get `name`, a program that isn't one of the project's packages.
-fn program_fix(name: str) -> str {
+fn program_fix(name: str, system: System) -> str {
     match name {
         "python" | "pip" => "Use ${name}3 instead, which is its name on newer computers",
         "pnpm" | "yarn" => "npm install -g $name",
@@ -121,9 +121,9 @@ fn program_fix(name: str) -> str {
     }
 }
 
-fn program_missing(name: str) -> Option<Crash> {
+fn program_missing(name: str, system: System) -> Option<Crash> {
     if !is_safe(name) { return .None }
-    crash("The project runs $name, which isn't installed", program_fix(name))
+    crash("The project runs $name, which isn't installed", program_fix(name, system))
 }
 
 fn nothing_answers(address: str, port: u64) -> Option<Crash> {
@@ -186,7 +186,7 @@ fn broken_package_json(problem: str) -> Option<Crash> {
 }
 
 /// Errors from Node and npm.
-fn node_line(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Option<Crash> {
+fn node_line(line: str, lines: Vec<str>, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     for npm in ["npm error ", "npm ERR! "] {
         if after_start(line, npm) is .Some(said) {
             if said.starts_with("enoent Could not read package.json") {
@@ -197,14 +197,14 @@ fn node_line(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Opti
                 return crash("This project has no script called $name", "Run npm run to see the ones it has")
             }
             if after_start(said, "JSON.parse Invalid package.json: ") is .Some(problem) { return broken_package_json(problem) }
-            return node_error(said, lines, manager, listed)
+            return node_error(said, lines, manager, listed, system)
         }
     }
-    if after_start(line, "[cause]: ") is .Some(cause) { return node_error(cause, lines, manager, listed) }
-    node_error(line, lines, manager, listed)
+    if after_start(line, "[cause]: ") is .Some(cause) { return node_error(cause, lines, manager, listed, system) }
+    node_error(line, lines, manager, listed, system)
 }
 
-fn node_error(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Option<Crash> {
+fn node_error(line: str, lines: Vec<str>, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     for start in ["Error: Cannot find ", "Error [ERR_MODULE_NOT_FOUND]: Cannot find "] {
         if after_start(line, start) is .Some(rest) {
             if !rest.starts_with("module '") && !rest.starts_with("package '") { return .None }
@@ -214,7 +214,7 @@ fn node_error(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Opt
     }
     if after_start(line, "Error: listen EADDRINUSE: address already in use ") is .Some(rest) {
         let .Some(address) = read_address(rest) else { return .None }
-        return port_taken(address.1)
+        return port_taken(address.1, system)
     }
     if after_start(line, "Error: listen EACCES: permission denied ") is .Some(rest) {
         let .Some(address) = read_address(rest) else { return .None }
@@ -235,7 +235,7 @@ fn node_error(line: str, lines: Vec<str>, manager: str, listed: Vec<str>) -> Opt
     }
     if line.starts_with("Error: spawn ") && line.ends_with(" ENOENT") {
         let .Some(name) = between(line, "Error: spawn ", " ENOENT") else { return .None }
-        return if name.contains("/") { no_such_file(name) } else { program_missing(name) }
+        return if name.contains("/") { no_such_file(name) } else { program_missing(name, system) }
     }
     if line.starts_with("SyntaxError: Cannot use import statement outside a module") {
         return crash(
@@ -337,7 +337,7 @@ fn python_import(rest: str) -> Option<Crash> {
 }
 
 /// Errors from Python. `place` is the `File "...", line ...` that Python printed just above, or empty.
-fn python_line(line: str, place: str, listed: Vec<str>) -> Option<Crash> {
+fn python_line(line: str, place: str, listed: Vec<str>, system: System) -> Option<Crash> {
     let import_or_use = line.starts_with("ImportError: ") || line.starts_with("AttributeError: ")
     if import_or_use && line.contains(" since it has the same name as the standard library module named '") {
         let .Some(file) = between(line, "(consider renaming '", "'") else { return .None }
@@ -368,7 +368,7 @@ fn python_line(line: str, place: str, listed: Vec<str>) -> Option<Crash> {
     let runs_program = place.ends_with("in _execute_child")
     if after_start(line, "FileNotFoundError: [Errno 2] No such file or directory: ") is .Some(rest) {
         let .Some(path) = between(rest, "'", "'") else { return .None }
-        return if runs_program && !path.contains("/") { program_missing(path) } else { file_not_there(path) }
+        return if runs_program && !path.contains("/") { program_missing(path, system) } else { file_not_there(path) }
     }
     if after_start(line, "PermissionError: [Errno 13] Permission denied: ") is .Some(rest) {
         let .Some(path) = between(rest, "'", "'") else { return .None }
@@ -378,10 +378,10 @@ fn python_line(line: str, place: str, listed: Vec<str>) -> Option<Crash> {
         let .Some(path) = between(line, "can't open file '", "'") else { return .None }
         return no_such_file(path)
     }
-    python_network(line)
+    python_network(line, system)
 }
 
-fn python_network(line: str) -> Option<Crash> {
+fn python_network(line: str, system: System) -> Option<Crash> {
     if line == "OSError: [Errno 48] Address already in use" || line == "OSError: [Errno 98] Address already in use" {
         return crash(
             "The port this project wants is already in use",
@@ -392,7 +392,7 @@ fn python_network(line: str) -> Option<Crash> {
         let .Some(address) = between(line, "error while attempting to bind on address (", ")") else { return .None }
         let pair = std.text.rsplit_once(address, ", ") catch { std.NotFound {} => { return .None } }
         let .Some(port) = read_number(pair.after) else { return .None }
-        return port_taken(port)
+        return port_taken(port, system)
     }
     if line.starts_with("ConnectionRefusedError: ") {
         return crash("The project tried to reach a program that isn't running", "Start what it needs, such as its database, then try again")
@@ -407,7 +407,7 @@ fn python_network(line: str) -> Option<Crash> {
     .None
 }
 
-fn command_missing(name: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+fn command_missing(name: str, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     if name.contains("/") { return no_such_file(name) }
     if !is_safe(name) { return .None }
     let what = "The command $name isn't installed"
@@ -420,7 +420,7 @@ fn command_missing(name: str, manager: str, listed: Vec<str>) -> Option<Crash> {
         }
         return crash(what, fix)
     }
-    crash(what, program_fix(name))
+    crash(what, program_fix(name, system))
 }
 
 fn script_blocked(path: str) -> Option<Crash> {
@@ -434,7 +434,7 @@ fn is_shell(name: str) -> bool {
 }
 
 /// Errors from the terminal, such as `sh: vite: command not found`, `sh: 1: vite: not found` and `zsh:1: command not found: vite`.
-fn shell_line(line: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+fn shell_line(line: str, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     let parts = line.split(": ")
     let count = parts.len()
     if count < 3 || count > 4 { return .None }
@@ -445,13 +445,13 @@ fn shell_line(line: str, manager: str, listed: Vec<str>) -> Option<Crash> {
         let zsh = program.split_once(":") catch { std.NotFound {} => std.text.Pair { before: program.clone(), after: "0" } }
         if is_shell(zsh.before) && read_number(zsh.after).is_some() {
             match name {
-                "command not found" => { return command_missing(problem, manager, listed) },
+                "command not found" => { return command_missing(problem, manager, listed, system) },
                 "no such file or directory" => { return no_such_file(problem) },
                 "permission denied" => { return script_blocked(problem) },
                 _ => {},
             }
         }
-        if (program == "env" || program == "/usr/bin/env") && problem == "No such file or directory" { return command_missing(name, manager, listed) }
+        if (program == "env" || program == "/usr/bin/env") && problem == "No such file or directory" { return command_missing(name, manager, listed, system) }
     } else {
         let place = parts[1].clone()
         let number = after_start(place, "line ") ?? place
@@ -459,7 +459,7 @@ fn shell_line(line: str, manager: str, listed: Vec<str>) -> Option<Crash> {
     }
     if !is_shell(program) { return .None }
     match problem {
-        "command not found" | "not found" => command_missing(name, manager, listed),
+        "command not found" | "not found" => command_missing(name, manager, listed, system),
         "No such file or directory" => no_such_file(name),
         "Permission denied" => script_blocked(name),
         _ => .None,
@@ -470,14 +470,14 @@ fn shell_line(line: str, manager: str, listed: Vec<str>) -> Option<Crash> {
 /// `listed` holds every package name that the project itself asks for.
 ///
 /// The first error that we know wins, because later ones are usually caused by it.
-pub fn explain(output: str, manager: str, listed: Vec<str>) -> Option<Crash> {
+pub fn explain(output: str, manager: str, listed: Vec<str>, system: System) -> Option<Crash> {
     let lines = lines_without_colour(output)
     let place = ""
     for whole in lines {
         let line = whole.trim()
-        if node_line(line, lines, manager, listed) is .Some(found) { return .Some(found) }
-        if python_line(line, place, listed) is .Some(found) { return .Some(found) }
-        if shell_line(line, manager, listed) is .Some(found) { return .Some(found) }
+        if node_line(line, lines, manager, listed, system) is .Some(found) { return .Some(found) }
+        if python_line(line, place, listed, system) is .Some(found) { return .Some(found) }
+        if shell_line(line, manager, listed, system) is .Some(found) { return .Some(found) }
         if line.starts_with("File \"") {
             place = line.clone()
         } else if !whole.starts_with(" ") && !whole.starts_with("\t") {

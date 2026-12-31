@@ -68,7 +68,7 @@ test "a package missing from the virtual environment" {
     }
 }
 test "a Django project starts with manage.py" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/manage.py", "")?
         put("/p/.venv/bin/python", "")?
         assert python_start("/p")? == .Some(".venv/bin/python manage.py runserver")
@@ -294,7 +294,7 @@ test "Python limits without a patch number mean its first release" {
 }
 
 test "a plain main.py is the start" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/main.py", "print('hi')\n")?
         assert python_start("/p")? == .Some("python3 main.py")
         put("/p/venv/bin/python", "")?
@@ -302,14 +302,14 @@ test "a plain main.py is the start" {
     }
 }
 test "a plain app.py is the start" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/app.py", "app = Flask(__name__)\napp.run(debug=True)\n")?
         put("/p/uv.lock", "")?
         assert python_start("/p")? == .Some("uv run python app.py")
     }
 }
 test "Poetry and Pipenv start a project in their own environment" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/main.py", "print('hi')\n")?
         put("/p/poetry.lock", "")?
         assert python_start("/p")? == .Some("poetry run python main.py")
@@ -319,14 +319,14 @@ test "Poetry and Pipenv start a project in their own environment" {
     }
 }
 test "main.py next to app.py is not clear" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/main.py", "")?
         put("/p/app.py", "")?
         assert python_start("/p")? == .None
     }
 }
 test "a web app that never starts itself is not clear" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/main.py", "from fastapi import FastAPI\napp = FastAPI()\n")?
         assert python_start("/p")? == .None
         put("/q/app.py", "import streamlit as st\nst.write('hi')\n")?
@@ -334,7 +334,7 @@ test "a web app that never starts itself is not clear" {
     }
 }
 test "a Python folder without a start file has no start" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/setup.py", "")?
         assert python_start("/p")? == .None
     }

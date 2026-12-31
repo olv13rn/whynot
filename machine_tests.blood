@@ -19,56 +19,56 @@ fn install(name: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.
 }
 
 test "asks an installed tool for its version" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("v24.1.0\n")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("v24.1.0\n")), Machine.Live("/p", .Mac) } {
         install("node")?
         assert Machine.version("node") == .Some("v24.1.0")
     }
 }
 test "a tool that isn't there has no version" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p", .Mac) } {
         assert Machine.version("python") == .None
         assert Machine.version("pnpm") == .None
         assert Machine.version("nvm") == .None
     }
 }
 test "a tool that fails when asked has no version" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Python 3.12.0") }), Machine.Live("/p", .Mac) } {
         install("python3")?
         assert Machine.version("python3") == .None
     }
 }
 test "a tool that is killed or takes too long has no version" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Signal { number: 9 }, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Signal { number: 9 }, ..said("Python 3.12.0") }), Machine.Live("/p", .Mac) } {
         install("python3")?
         assert Machine.version("python3") == .None
     }
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { timed_out: true, ..said("Python 3.12.0") }), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { timed_out: true, ..said("Python 3.12.0") }), Machine.Live("/p", .Mac) } {
         install("python3")?
         assert Machine.version("python3") == .None
     }
 }
 test "a Python tool that fails when asked has no version" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("") }), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("") }), Machine.Live("/p", .Mac) } {
         install("poetry")?
         assert Machine.version("poetry") == .None
     }
 }
 test "finds nvm by its file" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p", .Mac) } {
         std.sys.Env.Test.set("HOME", "/home/me")
         put("/home/me/.nvm/nvm.sh", "")?
         assert Machine.version("nvm") == .Some("")
     }
 }
 test "finds nvm where NVM_DIR says" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("")), Machine.Live("/p", .Mac) } {
         std.sys.Env.Test.set("NVM_DIR", "/opt/nvm")
         put("/opt/nvm/nvm.sh", "")?
         assert Machine.version("nvm") == .Some("")
     }
 }
 test "reads a virtual environment's version without running it" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p", .Mac) } {
         put("/p/.venv/pyvenv.cfg", "home = /usr/bin\nversion = 3.12.1\n")?
         put("/p/.venv/bin/python", "")?
         put("/p/uvenv/pyvenv.cfg", "home = /usr/bin\nversion_info = 3.11.9\n")?
@@ -87,21 +87,21 @@ test "an environment whose Python is a link to nothing has no version" {
         put("$root/real-python", "")?
         std.sys.Fs.make_dir_all("$root/.venv/bin")?
         std.sys.Fs.symlink("$root/real-python", python)?
-        let before = provide { Machine.Live(root.clone()) } { Machine.version(python) }
+        let before = provide { Machine.Live(root.clone(), .Mac) } { Machine.version(python) }
         std.sys.Fs.remove("$root/real-python")?
-        let later = provide { Machine.Live(root.clone()) } { Machine.version(python) }
+        let later = provide { Machine.Live(root.clone(), .Mac) } { Machine.version(python) }
         assert before == .Some("Python 3.12.1")
         assert later == .None
     }
 }
 test "an environment that doesn't say its version still has a Python" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p", .Mac) } {
         put("/p/env/bin/python", "")?
         assert Machine.version("/p/env/bin/python") == .Some("")
     }
 }
 test "a program from the project's own folder is never run" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p", .Mac) } {
         std.sys.Env.Test.set("PATH", "/p/.venv/bin:/p/node_modules/.bin")
         put("/p/.venv/pyvenv.cfg", "version = 3.12.1\n")?
         put("/p/.venv/bin/python3", "")?
@@ -112,26 +112,26 @@ test "a program from the project's own folder is never run" {
     }
 }
 test "asks python3 for its packages" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("Flask\nPyYAML\n")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("Flask\nPyYAML\n")), Machine.Live("/p", .Mac) } {
         assert Machine.python_packages() == .None
         install("python3")?
         assert Machine.python_packages() == .Some(["Flask", "PyYAML"])
     }
 }
 test "a python3 that can't list its packages means we can't tell" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Flask\n") }), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(std.sys.Output { status: .Code { code: 1 }, ..said("Flask\n") }), Machine.Live("/p", .Mac) } {
         install("python3")?
         assert Machine.python_packages() == .None
     }
 }
 test "asks lsof who has a port" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("p12\ncnode\n")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("p12\ncnode\n")), Machine.Live("/p", .Mac) } {
         install("lsof")?
-        assert Machine.port_user(3000) == .Some("node")
+        assert Machine.port_user(3000) == .Some(PortUser { program: "node", pid: 12 })
     }
 }
 test "a setting in the terminal counts" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, Machine.Live("/p", .Mac) } {
         std.sys.Env.Test.set("API_KEY", "x")
         assert Machine.has_setting("API_KEY")
         assert !Machine.has_setting("OTHER")
@@ -182,7 +182,7 @@ test "being told to stop is not a crash" {
     }
 }
 test "finds a package manager without running it" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p") } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Process.Test, std.sys.Process.Says(said("wrong")), Machine.Live("/p", .Mac) } {
         install("pnpm")?
         assert Machine.version("pnpm") == .Some("")
         assert Machine.version("yarn") == .None

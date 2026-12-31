@@ -8,15 +8,23 @@ pub enum Level { Good, Unsure, Broken }
 @derive(Eq, Show)
 pub struct Finding { level: Level, what: str, fix: Option<str> = .None }
 
+/// A running program that has a port, and its number.
+@derive(Eq, Show)
+pub struct PortUser { program: str, pid: u64 }
+
 /// Everything the checks ask about the computer itself. Tests swap in a pretend one.
 pub service Machine {
+    /// The kind of computer it is.
+    fn system() -> System
+    /// The command that starts the computer's own Python.
+    fn python_name() -> str
     /// What `tool --version` prints, or `.None` if the tool isn't installed.
     fn version(tool: str) -> Option<str>
     /// The program that has `port` now.
-    fn port_user(port: u64) -> Option<str>
+    fn port_user(port: u64) -> Option<PortUser>
     /// Whether the terminal already sets `name`.
     fn has_setting(name: str) -> bool
-    /// The packages installed for the computer's own python3, or `.None` if we can't tell.
+    /// The packages installed for the computer's own Python, or `.None` if we can't tell.
     fn python_packages() -> Option<Vec<str>>
 }
 

@@ -520,7 +520,7 @@ pub fn check_python(dir: str) -> Vec<Finding> needs { std.sys.Fs, Machine } fail
 }
 
 /// The command that starts the Python project in `dir`, when that's clear.
-pub fn python_start(dir: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn python_start(dir: str) -> Option<str> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
     let python = match installer_by_lock(dir)? {
         .Pip => "python3",
         .Uv => "uv run python",

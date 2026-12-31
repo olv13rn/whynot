@@ -1,0 +1,8 @@
+/// The kinds of computer whynot runs on, and what differs between them.
+namespace whynot
+
+@derive(Copy, Eq, Show)
+pub enum System { Mac, Windows }
+
+/// The system this copy of whynot was built for.
+pub fn this_system() -> System { if std.os.windows() { .Windows } else { .Mac } }

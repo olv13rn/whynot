@@ -2,7 +2,7 @@ namespace whynot
 
 /// Whether `output` is explained this way in a project whose package list is `listed`.
 fn says_with(output: str, listed: Vec<str>, what: str, fix: str) -> bool {
-    explain(output, "npm", listed) == .Some(Crash { what: what.clone(), fix: fix.clone() })
+    explain(output, "npm", listed, .Mac) == .Some(Crash { what: what.clone(), fix: fix.clone() })
 }
 
 fn says(output: str, what: str, fix: str) -> bool { says_with(output, [], what, fix) }
@@ -39,7 +39,7 @@ test "knows Python packages whose install name is different" {
 test "explains a missing setting in Python" {
     assert says("  File \"<frozen os>\", line 709, in __getitem__\nKeyError: 'DATABASE_URL'\n", "The setting DATABASE_URL is missing", "Add DATABASE_URL to your .env file, or set it in the terminal")
 }
-test "an ordinary KeyError isn't a missing setting" { assert explain("KeyError: 'name'\n", "npm", []) == .None }
+test "an ordinary KeyError isn't a missing setting" { assert explain("KeyError: 'name'\n", "npm", [], .Mac) == .None }
 test "explains a command that isn't installed" {
     assert says("sh: vite: command not found\n", "The command vite isn't installed", "npm install   (it normally comes with the project's packages)")
 }
@@ -64,7 +64,7 @@ test "explains the OpenSSL error from old build tools" {
 test "explains a mistake in Python code" {
     assert says("  File \"/p/app.py\", line 7\n    x = {\n        ^\nSyntaxError: '{' was never closed\n", "There is a mistake in the code, in /p/app.py on line 7: '{' was never closed", "This one is in the code, not your setup. Fix that line")
 }
-test "says nothing about an error it doesn't know" { assert explain("all fine\n", "npm", []) == .None }
+test "says nothing about an error it doesn't know" { assert explain("all fine\n", "npm", [], .Mac) == .None }
 
 test "picks the error line out of a stack trace" {
     assert error_line("node:events:486\n      throw er;\n\nTypeError: x is not a function\n    at run (/p/a.js:3:1)\n") == .Some("TypeError: x is not a function")
@@ -74,7 +74,7 @@ test "no output has no error line" { assert error_line("\n") == .None }
 
 // From here on the text is real output from Node 24.14.1, npm 11.11.0 and Python 3.14.2, with folders shortened to /p.
 
-fn quiet(output: str) -> bool { explain(output, "npm", []) == .None }
+fn quiet(output: str) -> bool { explain(output, "npm", [], .Mac) == .None }
 
 test "explains a start file that isn't there in Node" {
     assert says("Error: Cannot find module '/p/missing.js'\n    at Module._resolveFilename (node:internal/modules/cjs/loader:1456:15) {\n  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js v24.14.1\n", "There is no file called /p/missing.js", "Check the name, and that you are in the project's main folder")
@@ -205,7 +205,7 @@ test "nothing taken from a crash ends up in an install command" {
         "ModuleNotFoundError: No module named 'strange-thing'", "/bin/python3: No module named strange-thing", "sh: strange-thing: command not found",
         "zsh:1: command not found: strange-thing", "Error: spawn strange-thing ENOENT", "env: strange-thing: No such file or directory",
     ] {
-        let .Some(found) = explain(text, "npm", ["express"]) else { assert false; return }
+        let .Some(found) = explain(text, "npm", ["express"], .Mac) else { assert false; return }
         assert !found.fix.contains("install strange-thing") && !found.fix.contains("Install strange-thing")
     }
 }

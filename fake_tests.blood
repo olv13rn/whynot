@@ -1,15 +1,17 @@
 namespace whynot
 
 /// A pretend computer for tests.
-struct Pretend { tools: Vec<(str, str)> = [], ports: Vec<(u64, str)> = [], settings: Vec<str> = [], python_packages: Option<Vec<str>> = .Some([]) }
+struct Pretend { tools: Vec<(str, str)> = [], ports: Vec<(u64, str)> = [], settings: Vec<str> = [], python_packages: Option<Vec<str>> = .Some([]), system: System = .Mac, python: str = "python3" }
 
 layer Machine.Fake(m: Pretend): Machine {
+    fn system() -> System { m.system }
+    fn python_name() -> str { m.python.clone() }
     fn version(tool: str) -> Option<str> {
         for t in m.tools { if t.0 == tool { return .Some(t.1.clone()) } }
         .None
     }
-    fn port_user(port: u64) -> Option<str> {
-        for p in m.ports { if p.0 == port { return .Some(p.1.clone()) } }
+    fn port_user(port: u64) -> Option<PortUser> {
+        for p in m.ports { if p.0 == port { return .Some(PortUser { program: p.1.clone(), pid: 4321 }) } }
         .None
     }
     fn has_setting(name: str) -> bool { m.settings.contains(name) }

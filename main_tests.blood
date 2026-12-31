@@ -85,7 +85,7 @@ test "messages show the folder the way it was given" {
     assert short_path("/other/file", "/me/app") == "/other/file"
 }
 test "finds both halves of a project" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, Machine.Fake(Pretend {}) } {
         put("/p/package.json", "{\"scripts\": {\"dev\": \"vite\"}}")?
         put("/p/requirements.txt", "")?
         assert halves("/p")? == [Half { kind: "Node", command: .Some("npm run dev") }, Half { kind: "Python" }]

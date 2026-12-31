@@ -70,7 +70,7 @@ fn is_python(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
 struct Half { kind: str, command: Option<str> = .None }
 
 /// The parts of the project in `dir`.
-fn halves(dir: str) -> Vec<Half> needs { std.sys.Fs } fails { std.sys.IoError } {
+fn halves(dir: str) -> Vec<Half> needs { std.sys.Fs, Machine } fails { std.sys.IoError } {
     let parts: Vec<Half> = []
     if is_node(dir)? { parts.push(Half { kind: "Node", command: node_start(dir)? }) }
     if is_python(dir)? { parts.push(Half { kind: "Python", command: python_start(dir)? }) }
@@ -179,7 +179,7 @@ fn screen_width() -> u64 needs { std.sys.Tty } {
 
 fn check(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Tty } fails { std.sys.IoError } {
     let .Some(path) = folder(dir) else { return 2 }
-    let checked = provide { Machine.Live(path.clone()) } { check_all(path)? }
+    let checked = provide { Machine.Live(path.clone(), this_system()) } { check_all(path)? }
     let .Some(found) = checked else {
         std.sys.Stdio.eprintln("whynot: ${not_a_project(dir)}")
         return 2
@@ -210,10 +210,10 @@ fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sy
         },
     }
     if end.ok || end.stopped { return end }
-    if crash.is_none() { crash = explain(end.errors, node_manager(path)?, listed_packages(path)?) }
+    if crash.is_none() { crash = explain(end.errors, node_manager(path)?, listed_packages(path)?, this_system()) }
     if crash is .Some(c) { crash = .Some(shorten(c, path)) }
     let checked: Result<Option<Vec<Finding>>, std.sys.IoError> = try {
-        provide { Machine.Live(path.clone()) } {
+        provide { Machine.Live(path.clone(), this_system()) } {
             if kind.is_empty() { check_all(path)? } else { Option.Some(check_half(path, kind)?) }
         }
     }
@@ -226,7 +226,7 @@ fn run(move cmd: std.sys.Command, path: str, kind: str) -> Ending needs { std.sy
 
 fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
     let .Some(path) = folder(dir) else { return 2 }
-    let parts = halves(path)?
+    let parts = provide { Machine.Live(path.clone(), this_system()) } { halves(path)? }
     if parts.is_empty() {
         std.sys.Stdio.eprintln("whynot: ${not_a_project(dir)}")
         return 2
@@ -239,7 +239,7 @@ fn start(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys
         if end.ok && end_text(parts, i) is .Some(text) { std.sys.Stdio.eprintln("\nwhynot: $text") }
         return if end.ok || end.stopped { 0 } else { 1 }
     }
-    let found = provide { Machine.Live(path.clone()) } { check_all(path)? }
+    let found = provide { Machine.Live(path.clone(), this_system()) } { check_all(path)? }
     if render_problems(found ?? [], in_colour(2)) is .Some(problems) {
         std.sys.Stdio.write_err_bytes("whynot: I can't tell how this project starts. $problems")?
         return 1

@@ -16,7 +16,7 @@ test "knows the usual port of common tools" {
 test "building with vite uses no port" { assert usual_port("vite build") == .None }
 test "a tool's name inside another word doesn't count" { assert usual_port("node next-steps.js") == .None }
 
-test "reads the program that has a port" { assert program_in_lsof("p1332\ncControlCenter\nf11\n") == .Some("ControlCenter") }
+test "reads the program that has a port" { assert program_in_lsof("p1332\ncControlCenter\nf11\n") == .Some(PortUser { program: "ControlCenter", pid: 1332 }) }
 test "no lsof output means no program" { assert program_in_lsof("") == .None }
 test "names the database that usually answers on a port" {
     assert service_on(5432) == .Some("PostgreSQL")
